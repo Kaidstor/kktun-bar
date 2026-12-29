@@ -11,6 +11,7 @@ struct WatchChange: Sendable {
     var auditChildren: ChildAlerts?
     var auditMixed: AuditAction?
     var auditDirect: AuditAction?
+    var auditChromeHelper: AuditAction?
     var ignoreChildProcesses: [String]?
     var ignoreIPs: [String]?
     var ignoreDomains: [String]?
@@ -38,11 +39,13 @@ enum BarCommand: Sendable {
       --audit-children all|direct-only|none   Все отклонения, только прямые или без тревог
       --audit-direct warn|allow               Прямой выход при ожидании any
       --audit-mixed warn|allow                Мост и VPN при ожидании any
+      --audit-chrome-helper warn|allow        codex → Chrome Helper (Aperitif) через KkProxy на 443 при any
       --ignore-child ИМЯ                      Исключить команду и её потомков из предупреждений
       --ignore-ip IP                          Исключить один IPv4 или IPv6 на всех портах
       --ignore-domain ДОМЕН                   Точное имя, для соединений без имени сверять IP по DNS
     На общем IP исключение по DNS может скрыть предупреждения о других сайтах.
-    По умолчанию all, warn и пустые списки. Повторяйте параметр для замены списка.
+    По умолчанию дочерние процессы all, прямой и смешанный выход warn, Chrome Helper allow.
+    Списки исключений изначально пусты. Повторяйте параметр для замены списка.
     Значение - очищает соответствующий список. История и блокировка не меняются.
     kktun-bar audit enable|disable     Контроль всех портов и дочерних процессов
     kktun-bar audit status|show        Сводка или открытие панели маршрутов
@@ -110,6 +113,9 @@ enum BarCommand: Sendable {
             case "--audit-mixed" where change.auditMixed == nil:
                 guard let action = AuditAction(rawValue: value) else { throw BarError("Нужно warn или allow") }
                 change.auditMixed = action
+            case "--audit-chrome-helper" where change.auditChromeHelper == nil:
+                guard let action = AuditAction(rawValue: value) else { throw BarError("Нужно warn или allow") }
+                change.auditChromeHelper = action
             case "--ignore-child": try append(value, to: &change.ignoreChildProcesses, option: args[i])
             case "--ignore-ip": try append(value, to: &change.ignoreIPs, option: args[i])
             case "--ignore-domain": try append(value, to: &change.ignoreDomains, option: args[i])

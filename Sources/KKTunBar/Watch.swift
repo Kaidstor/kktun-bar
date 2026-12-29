@@ -43,9 +43,12 @@ struct WatchGroup: Codable, Equatable, Sendable {
     var auditChildren: ChildAlerts?
     var auditMixed: AuditAction?
     var auditDirect: AuditAction?
+    var auditChromeHelper: AuditAction?
     var ignoreChildProcesses: [String]?
     var ignoreIPs: [String]?
     var ignoreDomains: [String]?
+
+    var supportsChromeException: Bool { expected == .any && processes.contains("codex") }
 
     var ruleSummary: String {
         var rules = [String]()
@@ -54,6 +57,9 @@ struct WatchGroup: Codable, Equatable, Sendable {
         }
         if expected == .any && auditMixed == .allow { rules.append("Можно совмещать мост и VPN") }
         if expected == .any && auditDirect == .allow { rules.append("Разрешён прямой выход") }
+        if supportsChromeException && auditChromeHelper != .warn && auditMixed != .allow && (auditChildren ?? .all) == .all {
+            rules.append("Без тревоги · Chrome Helper через KkProxy на 443")
+        }
         if let list = ignoreChildProcesses, !list.isEmpty {
             rules.append("Исключения · " + list.joined(separator: ", "))
         }
@@ -63,7 +69,7 @@ struct WatchGroup: Codable, Equatable, Sendable {
     }
 
     static let gemini = Self(name: "Gemini", processes: ["agy", "Antigravity"])
-    static let codex = Self(name: "Codex", processes: ["codex", "ChatGPT"])
+    static let codex = Self(name: "Codex", processes: ["codex", "ChatGPT"], auditChromeHelper: .allow)
 
     var label: String {
         if name == Self.gemini.name && processes == Self.gemini.processes { return "Gemini · Antigravity" }
@@ -108,6 +114,9 @@ struct WatchConfig: Codable, Equatable, Sendable {
             guard (1...18).contains(group.processes.count), Set(group.processes).count == group.processes.count,
                   group.processes.allSatisfy(validProcess) else {
                 throw BarError("Нужно от 1 до 18 имён процессов без повторов, путей, запятых или PID")
+            }
+            if group.processes.contains("codex") && group.auditChromeHelper == nil {
+                normalized.groups[index].auditChromeHelper = .allow
             }
             if let ignored = group.ignoreChildProcesses {
                 guard ignored.count <= 32, Set(ignored).count == ignored.count, ignored.allSatisfy(validProcess),
@@ -165,6 +174,12 @@ struct WatchConfig: Codable, Equatable, Sendable {
             if let mode = change.auditChildren { next.groups[i].auditChildren = mode == .all ? nil : mode }
             if let mixed = change.auditMixed { next.groups[i].auditMixed = mixed == .warn ? nil : mixed }
             if let direct = change.auditDirect { next.groups[i].auditDirect = direct == .warn ? nil : direct }
+            if let chrome = change.auditChromeHelper {
+                guard next.groups[i].processes.contains("codex") else {
+                    throw BarError("Для правила Chrome Helper в группе нужен процесс codex")
+                }
+                next.groups[i].auditChromeHelper = chrome
+            }
             if let list = change.ignoreChildProcesses { next.groups[i].ignoreChildProcesses = list.isEmpty ? nil : list }
             if let list = change.ignoreIPs { next.groups[i].ignoreIPs = list.isEmpty ? nil : list }
             if let list = change.ignoreDomains { next.groups[i].ignoreDomains = list.isEmpty ? nil : list }

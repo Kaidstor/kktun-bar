@@ -97,6 +97,11 @@ struct AuditFlow: Identifiable, Codable {
             if reason == .mixed && group.auditMixed == .allow { ignoredBy = "mixed" }
             if reason == .direct && group.auditDirect == .allow { ignoredBy = "direct" }
         }
+        if ignoredBy == nil, reason == .mixed, route == .kkproxy, port == 443,
+           root == "codex", pid != rootPID, process == "Google Chrome Helper (Aperitif)",
+           group.auditChromeHelper != .warn {
+            ignoredBy = "chrome-helper"
+        }
         alert = ignoredBy == nil
     }
 
@@ -107,6 +112,7 @@ struct AuditFlow: Identifiable, Codable {
             case "direct-only": return "Для дочерних учитывается только прямой выход"
             case "mixed": return "Мост и VPN разрешены вместе"
             case "direct": return "Прямой выход разрешён"
+            case "chrome-helper": return "Исключение · Chrome Helper через KkProxy на 443"
             default:
                 let value = ignoredValue
                 if ignoredBy.hasPrefix("dns:") { return "Исключение по IP из DNS · " + value }

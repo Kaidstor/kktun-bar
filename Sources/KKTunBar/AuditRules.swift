@@ -7,6 +7,7 @@ struct AuditRules: View {
     let close: () -> Void
     @State private var direct: Bool
     @State private var mixed: Bool
+    @State private var excludeChromeHelper: Bool
     @State private var children: ChildAlerts
     @State private var exceptions: String
     @State private var ips: [String]
@@ -22,6 +23,7 @@ struct AuditRules: View {
         self.close = close
         _direct = State(initialValue: group.auditDirect != .allow)
         _mixed = State(initialValue: group.auditMixed != .allow)
+        _excludeChromeHelper = State(initialValue: group.auditChromeHelper != .warn)
         _children = State(initialValue: group.auditChildren ?? .all)
         _exceptions = State(initialValue: group.ignoreChildProcesses?.joined(separator: ", ") ?? "")
         _ips = State(initialValue: group.ignoreIPs ?? [])
@@ -33,6 +35,7 @@ struct AuditRules: View {
         do {
             try save(WatchChange(action: .edit, name: group.name, auditChildren: children,
                                  auditMixed: mixed ? .warn : .allow, auditDirect: direct ? .warn : .allow,
+                                 auditChromeHelper: group.supportsChromeException ? (excludeChromeHelper ? .allow : .warn) : nil,
                                  ignoreChildProcesses: names, ignoreIPs: ips, ignoreDomains: domains))
             close()
         } catch {
@@ -120,6 +123,13 @@ struct AuditRules: View {
                     }
                 }
                 .labelsHidden().pickerStyle(.radioGroup)
+                if group.supportsChromeException {
+                    Toggle("Исключить Chrome Helper через KkProxy", isOn: $excludeChromeHelper)
+                        .disabled(!mixed || children != .all)
+                        .padding(.top, 4)
+                    Text("Только Google Chrome Helper (Aperitif) из codex на порту 443. Прямой выход проверяется по правилам группы.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 TextField("Исключения, например ssh, git", text: $exceptions)
                     .accessibilityLabel("Исключения").disabled(children == .none)
                 Text("Имена через запятую. Указанные команды и их потомки останутся во вкладке «Все» без предупреждений.")
