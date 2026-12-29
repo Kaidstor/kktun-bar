@@ -59,7 +59,8 @@ struct WatchStore {
     mutating func save(_ config: WatchConfig) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        let bytes = try encoder.encode(config.validated()) + Data([10])
+        let config = try config.validated()
+        let bytes = try encoder.encode(config) + Data([10])
         guard bytes.count <= 65536 else { throw BarError("Размер config.json превышает 64 КиБ") }
         let tmp = directory.appendingPathComponent(".\(UUID().uuidString).tmp")
         let fd = open(tmp.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)

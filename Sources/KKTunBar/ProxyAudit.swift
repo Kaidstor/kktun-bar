@@ -48,11 +48,36 @@ struct AuditFlow: Identifiable, Codable {
         }
     }
 
-    mutating func apply(_ group: WatchGroup, childNames: [String]) {
+    mutating func apply(_ group: WatchGroup, childNames: [String], dns: [String: Set<String>],
+                        matches: inout [String: Bool]) {
         ignoredBy = nil
         alert = false
         guard let reason else { return }
-        if pid != rootPID {
+        let domains = group.ignoreDomains ?? []
+        if group.ignoreIPs != nil || !domains.isEmpty, let ip = AuditDestination.ip(address) {
+            if group.ignoreIPs?.contains(ip) == true { ignoredBy = "ip:" + ip }
+            if let hostname {
+                if ignoredBy == nil, let name = AuditDestination.domain(hostname), domains.contains(name) {
+                    ignoredBy = "domain:" + name
+                }
+            } else {
+                // A later DNS rotation must not change which closed connections were exceptions.
+                matches = matches.filter { domains.contains($0.key) }
+                for name in domains where active || matches[name] == nil {
+                    if let addresses = dns[name], !addresses.isEmpty {
+                        matches[name] = addresses.contains(ip)
+                    } else {
+                        matches[name] = nil
+                    }
+                }
+                if ignoredBy == nil, let name = domains.first(where: { matches[$0] == true }) {
+                    ignoredBy = "dns:" + name
+                }
+            }
+        } else {
+            matches.removeAll()
+        }
+        if ignoredBy == nil && pid != rootPID {
             if let ignored = group.ignoreChildProcesses?.first(where: { $0 == process || childNames.contains($0) }) {
                 ignoredBy = "process:" + ignored
             } else if group.auditChildren == ChildAlerts.none {
@@ -75,7 +100,12 @@ struct AuditFlow: Identifiable, Codable {
             case "direct-only": return "Для дочерних учитывается только прямой выход"
             case "mixed": return "Мост и VPN разрешены вместе"
             case "direct": return "Прямой выход разрешён"
-            default: return "Исключение · " + String(ignoredBy.dropFirst("process:".count))
+            default:
+                let value = ignoredValue
+                if ignoredBy.hasPrefix("dns:") { return "Исключение по IP из DNS · " + value }
+                if ignoredBy.hasPrefix("ip:") { return "Исключение по IP · " + value }
+                if ignoredBy.hasPrefix("domain:") { return "Исключение по домену · " + value }
+                return "Исключение · " + value
             }
         }
         return switch reason {
@@ -84,6 +114,13 @@ struct AuditFlow: Identifiable, Codable {
         case .unexpectedRoute: "Ожидали \(expected.title)"
         case nil: nil
         }
+    }
+
+    private var ignoredValue: String { String((ignoredBy ?? "").drop { $0 != ":" }.dropFirst()) }
+
+    var destinationException: String? {
+        guard let ignoredBy, ["ip:", "domain:", "dns:"].contains(where: ignoredBy.hasPrefix) else { return nil }
+        return ignoredValue
     }
 
     var canResolve: Bool {
@@ -146,6 +183,7 @@ struct ProxyAudit: Sendable {
         let counters: Bytes
         var flow: AuditFlow
         let childNames: [String]
+        var matches = [String: Bool]()
     }
 
     private(set) var enabled = false
@@ -159,7 +197,14 @@ struct ProxyAudit: Sendable {
     private var active = [Socket: Prior]()
     private var closed = [Prior]()
     private var incidents = [Prior]()
+    private(set) var dns = [String: Set<String>]()
     private var serial = 0
+
+    mutating func updateDNS(_ answers: [String: Set<String>], groups: [WatchGroup]) {
+        guard enabled, answers != dns else { return }
+        dns = answers
+        configure(enabled: true, replacing: groups, with: groups)
+    }
 
     mutating func configure(enabled: Bool, replacing groups: [WatchGroup], with next: [WatchGroup]) {
         guard enabled == self.enabled else { self = Self(enabled: enabled); return }
@@ -174,7 +219,7 @@ struct ProxyAudit: Sendable {
         func reapply(_ prior: Prior) -> Prior? {
             guard let group = byName[prior.flow.group] else { return nil }
             var updated = prior
-            updated.flow.apply(group, childNames: prior.childNames)
+            updated.flow.apply(group, childNames: prior.childNames, dns: dns, matches: &updated.matches)
             return updated
         }
         active = active.compactMapValues(reapply)
@@ -263,9 +308,9 @@ struct ProxyAudit: Sendable {
                 }
                 total.bytes = total.bytes + delta
                 flow.classify(usedBridge: bridgedRoots.contains(owner.identity))
-                flow.apply(group, childNames: owner.childNames)
                 flow.bytes = flow.bytes + delta
-                let prior = Prior(counters: row.bytes, flow: flow, childNames: owner.childNames)
+                var prior = Prior(counters: row.bytes, flow: flow, childNames: owner.childNames)
+                prior.flow.apply(group, childNames: owner.childNames, dns: dns, matches: &prior.matches)
                 if row.finished {
                     archive(prior)
                 } else {

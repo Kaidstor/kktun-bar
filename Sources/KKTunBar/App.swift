@@ -248,6 +248,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             model.initialBlockHistory = args.contains("--protection-history")
             model.showingProtection = model.initialBlockHistory || args.contains("--protection")
             model.snapshot.configure(config)
+            model.refreshDomains()
             _ = await model.filter.read()
             if args.contains("--show") {
                 item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)

@@ -20,6 +20,7 @@ final class Monitor: ObservableObject {
     var initialBlockHistory = false
     let filter = FilterControl()
     private var auditRevision = 0
+    private let auditDNS = AuditDNS()
     private let sampler = Sampler()
     private var exitTask: Task<Void, Never>?
     private var store: WatchStore
@@ -231,7 +232,18 @@ final class Monitor: ObservableObject {
         } catch { stopStream(failed: true) }
     }
 
+    func refreshDomains() {
+        let names = snapshot.auditing ? Set(snapshot.enabled.flatMap { $0.group.ignoreDomains ?? [] }) : []
+        auditDNS.refresh(names) { [weak self] answers in
+            guard let self, self.snapshot.audit.enabled, answers != self.snapshot.audit.dns else { return }
+            let groups = self.snapshot.providers.map(\.group)
+            self.snapshot.audit.updateDNS(answers, groups: groups)
+            self.onChange?()
+        }
+    }
+
     private func schedule(hidden: Bool, frame: NettopFrame? = nil) {
+        refreshDomains()
         if !hidden && frame == nil { stopStream() }
         if reading != nil {
             if !hidden && pollingPartial { needsFullPoll = true }

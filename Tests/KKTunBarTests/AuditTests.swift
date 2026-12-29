@@ -201,6 +201,73 @@ private func monitored() -> Snapshot {
     #expect(report.alerts == 0)
 }
 
+@Test func addressExceptionsReclassifyOnlyTheSelectedGroupAcrossPortsAndKeepHistory() throws {
+    let other = WatchGroup(name: "Other", processes: ["editor"])
+    let initial = WatchConfig(groups: [group, other], audit: true)
+    var s = Snapshot()
+    s.configure(initial)
+    let root = row("8.8.8.8:443", "en0", pid: 11)
+    let child = row("::ffff:8.8.8.8.22", "en0", transport: "tcp6", down: 90)
+    for (time, rows) in [[root], [root, child], [root]].enumerated() {
+        var frame = sample(rows, Double(time))
+        frame.scope?.owners = AuditScope.tree(tree, groups: initial.groups)
+        s.update(frame)
+    }
+    #expect(s.auditStatus.alerts == 4)
+    let edited = try initial.changing(WatchChange(action: .edit, name: group.name, ignoreIPs: ["8.8.8.8"]))
+    s.configure(edited)
+    let report = s.audit.report(history: true, problem: nil)
+    #expect(report.alerts == 2 && report.latestAlert?.group == other.name)
+    let muted = try #require(report.history?.filter { $0.group == group.name })
+    #expect(muted.count == 2 && muted.allSatisfy { !$0.alert && $0.ignoredBy == "ip:8.8.8.8" })
+    #expect(muted.contains { !$0.active && $0.bytes.down == 90 })
+    s.configure(initial)
+    #expect(s.auditStatus.alerts == 4)
+}
+
+@Test func domainExceptionsAreExactAndRejectAmbiguousRules() throws {
+    var s = monitored()
+    var frame = sample([row("8.8.8.8:443", "en0"), row("1.1.1.1:443", "en0")])
+    frame.scope?.hostnames = ["8.8.8.8": "Api.Example.org.", "1.1.1.1": "sub.api.example.org"]
+    s.update(frame)
+    let config = WatchConfig(groups: [group], audit: true)
+    guard case .change(let change) = try BarCommand.parse(["watch", "edit", group.name, "--ignore-domain", "API.EXAMPLE.org."])
+    else { throw BarError("Ошибка разбора команды") }
+    let edited = try config.changing(change)
+    #expect(edited.groups.first?.ignoreDomains == ["api.example.org"])
+    s.configure(edited)
+    #expect(s.auditStatus.alerts == 1 && s.auditStatus.latestAlert?.address == "1.1.1.1")
+    for bad in ["*.example.org", "example.org:443", "1.2.3.4", "https://example.org", "a..org"] {
+        #expect(throws: BarError.self) { try config.changing(WatchChange(action: .edit, name: group.name, ignoreDomains: [bad])) }
+    }
+    #expect(throws: BarError.self) { try config.changing(WatchChange(action: .edit, name: group.name, ignoreIPs: ["8.8.8.8/8"])) }
+    #expect(throws: BarError.self) { try config.changing(WatchChange(action: .edit, name: group.name, ignoreIPs: ["8.8.8.8", "::ffff:8.8.8.8"])) }
+}
+
+@Test func failedDNSCanRecoverButLaterRotationsCannotRewriteClosedTraffic() throws {
+    let name = "api.example.org"
+    var config = WatchConfig(groups: [group], audit: true)
+    config.groups[0].ignoreDomains = [name]
+    var s = Snapshot()
+    s.configure(config)
+    let known = row("9.9.9.9:443", "en0")
+    let live = row("8.8.8.8:443", "en0")
+    var first = sample([live, known, row("1.1.1.1:22", "en0")])
+    first.scope?.hostnames = ["9.9.9.9": "other.example.org"]
+    s.update(first)
+    s.update(sample([live, known], 2))
+    s.audit.updateDNS([name: []], groups: config.groups)
+    #expect(s.auditStatus.alerts == 3)
+    s.audit.updateDNS([name: ["8.8.8.8", "1.1.1.1", "9.9.9.9"]], groups: config.groups)
+    #expect(s.auditStatus.alerts == 1 && s.auditStatus.latestAlert?.address == "9.9.9.9")
+    s.audit.updateDNS([name: ["8.8.4.4"]], groups: config.groups)
+    let report = s.audit.report(history: true, problem: nil)
+    #expect(report.alerts == 2 && report.history?.first(where: { !$0.active })?.ignoredBy == "dns:" + name)
+    config.groups[0].ignoreDomains = nil
+    s.configure(config)
+    #expect(s.auditStatus.alerts == 3)
+}
+
 @Test func childRulesReclassifyLiveAndClosedFlowsWithoutLosingCounters() throws {
     var s = monitored()
     let proxy = row("127.0.0.1:10820", "lo0", pid: 11)

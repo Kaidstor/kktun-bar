@@ -12,6 +12,8 @@ struct WatchChange: Sendable {
     var auditMixed: AuditAction?
     var auditDirect: AuditAction?
     var ignoreChildProcesses: [String]?
+    var ignoreIPs: [String]?
+    var ignoreDomains: [String]?
 }
 
 enum AuditCommand: String, Sendable {
@@ -37,9 +39,11 @@ enum BarCommand: Sendable {
       --audit-direct warn|allow               Прямой выход при ожидании any
       --audit-mixed warn|allow                Мост и VPN при ожидании any
       --ignore-child ИМЯ                      Исключить команду и её потомков из предупреждений
-      --ignore-child -                        Убрать все исключения
-    По умолчанию all, warn и пустой список. Повторяйте --ignore-child, чтобы заменить список.
-    Исключения сохраняют трафик в истории и действуют на все запуски с таким именем в группе.
+      --ignore-ip IP                          Исключить один IPv4 или IPv6 на всех портах
+      --ignore-domain ДОМЕН                   Точное имя, для соединений без имени сверять IP по DNS
+    На общем IP исключение по DNS может скрыть предупреждения о других сайтах.
+    По умолчанию all, warn и пустые списки. Повторяйте параметр для замены списка.
+    Значение - очищает соответствующий список. История и блокировка не меняются.
     kktun-bar audit enable|disable     Контроль всех портов и дочерних процессов
     kktun-bar audit status|show        Сводка или открытие панели маршрутов
     kktun-bar audit history [--json]   Недавние соединения и предупреждения
@@ -86,6 +90,12 @@ enum BarCommand: Sendable {
             return .change(change)
         }
         guard args.count > 3, args.count % 2 == 1 else { throw BarError("Нужны параметры и их значения") }
+        func append(_ value: String, to list: inout [String]?, option: String) throws {
+            guard list == nil || (value != "-" && list?.isEmpty == false) else {
+                throw BarError("Для очистки укажите \(option) - без других значений этого параметра")
+            }
+            list = (list ?? []) + (value == "-" ? [] : [value])
+        }
         for i in stride(from: 3, to: args.count, by: 2) {
             let value = args[i + 1]
             switch args[i] {
@@ -100,11 +110,9 @@ enum BarCommand: Sendable {
             case "--audit-mixed" where change.auditMixed == nil:
                 guard let action = AuditAction(rawValue: value) else { throw BarError("Нужно warn или allow") }
                 change.auditMixed = action
-            case "--ignore-child":
-                if change.ignoreChildProcesses != nil && (value == "-" || change.ignoreChildProcesses?.isEmpty == true) {
-                    throw BarError("Для очистки укажите --ignore-child - без других исключений")
-                }
-                change.ignoreChildProcesses = (change.ignoreChildProcesses ?? []) + (value == "-" ? [] : [value])
+            case "--ignore-child": try append(value, to: &change.ignoreChildProcesses, option: args[i])
+            case "--ignore-ip": try append(value, to: &change.ignoreIPs, option: args[i])
+            case "--ignore-domain": try append(value, to: &change.ignoreDomains, option: args[i])
             case "--port":
                 guard let port = Int(value) else { throw BarError("Для --port нужно целое число") }
                 change.ports.append(port)

@@ -34,6 +34,8 @@ struct AuditDetails: View {
     @State private var section = 0
     @State private var confirming = false
     @State private var editing: WatchGroup?
+    @State private var destination: (row: AuditFlow, group: WatchGroup, suggested: String?)?
+    @State private var names = [String: String]()
     private var report: AuditReport {
         model.snapshot.audit.report(history: section != 0, problem: model.snapshot.problem)
     }
@@ -120,10 +122,11 @@ struct AuditDetails: View {
                         Spacer()
                         Text(row.lastSeen.formatted(date: .omitted, time: .standard)).foregroundStyle(.secondary)
                     }
-                    AuditAddress(row: row).id(row.address)
+                    AuditAddress(row: row, name: $names[row.address]).id(row.address)
                     HStack {
                         Text([row.routeTitle, row.device].filter { !$0.isEmpty }.joined(separator: " · "))
-                            .foregroundStyle(row.alert ? Color.orange : row.vpnName == nil ? color(row.route) : .purple).lineLimit(1)
+                            .foregroundStyle(row.alert ? Color.orange : row.ignoredBy != nil ? .secondary :
+                                                row.vpnName == nil ? color(row.route) : .purple).lineLimit(1)
                         Spacer(minLength: 3)
                         volume(row.bytes)
                     }
@@ -131,8 +134,19 @@ struct AuditDetails: View {
                         Text(explanation)
                             .font(.caption).foregroundStyle(row.alert ? Color.orange : .secondary)
                     }
-                    Text("\(row.active ? "Открыто" : "Было") · \(row.transport.uppercased()) · PID \(row.pid)")
-                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Text("\(row.active ? "Открыто" : "Было") · \(row.transport.uppercased()) · PID \(row.pid)")
+                            .foregroundStyle(.secondary).lineLimit(1)
+                        Spacer()
+                        if row.reason != nil, let group = model.snapshot.enabled.first(where: { $0.id == row.group })?.group {
+                            Button(row.destinationException == nil ? "Исключить…" : "Вернуть…") {
+                                destination = (row, group, names[row.address])
+                            }
+                            .buttonStyle(.link)
+                            .help("Изменить предупреждения для IP или домена в группе «\(row.group)»")
+                        }
+                    }
+                    .font(.caption)
                 }
                 .help("\(row.address) · \(row.firstSeen.formatted()) — \(row.lastSeen.formatted())")
                 Divider()
@@ -143,7 +157,11 @@ struct AuditDetails: View {
     }
 
     var body: some View {
-        if let editing {
+        if let destination {
+            AuditException(row: destination.row, group: destination.group, suggested: destination.suggested,
+                           save: { try model.saveChange($0, editing: destination.group) },
+                           close: { self.destination = nil })
+        } else if let editing {
             AuditRules(group: editing, model: model, save: { try model.saveChange($0, editing: editing) },
                        close: { self.editing = nil })
         } else {
@@ -193,7 +211,7 @@ struct AuditDetails: View {
             } else {
                 ScrollView { connections(value) }
                     .id(section)
-                    .frame(height: 282)
+                    .frame(height: 302)
             }
             VStack(alignment: .leading, spacing: 3) {
                 if let date = value.sampledAt {
@@ -209,21 +227,23 @@ struct AuditDetails: View {
 
 private struct AuditAddress: View {
     let row: AuditFlow
+    @Binding var name: String?
     @State private var lookingUp = false
-    @State private var answer: String?
+    @State private var missing = false
 
     var body: some View {
         HStack {
             Text(row.target).monospaced().lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-            if row.canResolve {
+            if row.canResolve && name == nil {
                 Spacer()
                 Button(lookingUp ? "Поиск…" : "Имя по DNS") {
                     lookingUp = true
                     let address = row.address
                     Task {
-                        let name = await Task.detached { ReverseDNS.lookup(address) }.value
+                        let answer = await Task.detached { ReverseDNS.lookup(address) }.value
                         guard !Task.isCancelled else { return }
-                        answer = name.map { "PTR · \($0)" } ?? "Имя не найдено"
+                        name = answer
+                        missing = answer == nil
                         lookingUp = false
                     }
                 }
@@ -231,6 +251,8 @@ private struct AuditAddress: View {
                 .help("Запросить у DNS имя адреса. Оно может отличаться от домена запроса.")
             }
         }
-        if let answer { Text(answer).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+        if row.canResolve, let name {
+            Text("PTR · \(name)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+        } else if missing { Text("Имя не найдено").font(.caption).foregroundStyle(.secondary) }
     }
 }

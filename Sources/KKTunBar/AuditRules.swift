@@ -9,6 +9,9 @@ struct AuditRules: View {
     @State private var mixed: Bool
     @State private var children: ChildAlerts
     @State private var exceptions: String
+    @State private var ips: [String]
+    @State private var domains: [String]
+    @State private var showingDestinations = false
     @State private var error: String?
     @State private var protection = false
 
@@ -21,6 +24,8 @@ struct AuditRules: View {
         _mixed = State(initialValue: group.auditMixed != .allow)
         _children = State(initialValue: group.auditChildren ?? .all)
         _exceptions = State(initialValue: group.ignoreChildProcesses?.joined(separator: ", ") ?? "")
+        _ips = State(initialValue: group.ignoreIPs ?? [])
+        _domains = State(initialValue: group.ignoreDomains ?? [])
     }
 
     private func apply() {
@@ -28,7 +33,7 @@ struct AuditRules: View {
         do {
             try save(WatchChange(action: .edit, name: group.name, auditChildren: children,
                                  auditMixed: mixed ? .warn : .allow, auditDirect: direct ? .warn : .allow,
-                                 ignoreChildProcesses: names))
+                                 ignoreChildProcesses: names, ignoreIPs: ips, ignoreDomains: domains))
             close()
         } catch {
             self.error = (error as? BarError)?.description ?? "Не удалось сохранить правила"
@@ -38,8 +43,48 @@ struct AuditRules: View {
     var body: some View {
         if protection {
             ProtectionView(model: model, group: group.name) { protection = false }
+        } else if showingDestinations {
+            destinations
         } else {
             warnings
+        }
+    }
+
+    private var destinations: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Button { showingDestinations = false } label: {
+                    Image(systemName: "chevron.left").frame(width: 20, height: 24).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).accessibilityLabel("К правилам группы")
+                Text("IP и домены · \(group.name)").font(.headline).lineLimit(1)
+            }
+            Text("Чтобы добавить адрес, нажмите «Исключить…» в строке обхода. Удаление вступит в силу после сохранения правил.")
+                .font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(ips + domains, id: \.self) { value in
+                        HStack(spacing: 8) {
+                            Image(systemName: ips.contains(value) ? "number" : "globe").foregroundStyle(.secondary)
+                            Text(value).lineLimit(2).truncationMode(.middle).help(value)
+                            Spacer(minLength: 4)
+                            Button {
+                                ips.removeAll { $0 == value }
+                                domains.removeAll { $0 == value }
+                            } label: { Image(systemName: "minus.circle") }
+                            .buttonStyle(.plain).accessibilityLabel("Снять исключение для \(value)")
+                        }
+                        Divider()
+                    }
+                    if ips.isEmpty && domains.isEmpty { Text("Нет исключений").foregroundStyle(.secondary) }
+                }
+                .padding(.trailing, 4)
+            }
+            .frame(height: 190)
+            HStack {
+                Spacer()
+                Button("К правилам") { showingDestinations = false }.keyboardShortcut(.defaultAction)
+            }
         }
     }
 
@@ -80,6 +125,17 @@ struct AuditRules: View {
                 Text("Имена через запятую. Указанные команды и их потомки останутся во вкладке «Все» без предупреждений.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            Divider()
+            Button { showingDestinations = true } label: {
+                HStack {
+                    Label("IP и домены", systemImage: "globe")
+                    Spacer()
+                    Text("\(ips.count + domains.count)").foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
             if let error {
                 Text(error).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }

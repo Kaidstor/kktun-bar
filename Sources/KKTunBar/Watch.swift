@@ -44,6 +44,8 @@ struct WatchGroup: Codable, Equatable, Sendable {
     var auditMixed: AuditAction?
     var auditDirect: AuditAction?
     var ignoreChildProcesses: [String]?
+    var ignoreIPs: [String]?
+    var ignoreDomains: [String]?
 
     var ruleSummary: String {
         var rules = [String]()
@@ -55,6 +57,8 @@ struct WatchGroup: Codable, Equatable, Sendable {
         if let list = ignoreChildProcesses, !list.isEmpty {
             rules.append("Исключения · " + list.joined(separator: ", "))
         }
+        let count = (ignoreIPs?.count ?? 0) + (ignoreDomains?.count ?? 0)
+        if count > 0 { rules.append("Исключено адресов · \(count)") }
         return rules.joined(separator: " · ")
     }
 
@@ -95,7 +99,9 @@ struct WatchConfig: Codable, Equatable, Sendable {
         func validProcess(_ value: String) -> Bool {
             valid(value) && !value.contains("/") && !value.contains(",") && !value.allSatisfy(\.isNumber)
         }
-        for group in groups {
+        var normalized = self
+        var domains = Set<String>()
+        for (index, group) in groups.enumerated() {
             guard valid(group.name), names.insert(group.name.lowercased()).inserted else {
                 throw BarError("Укажите уникальное непустое имя группы до 128 байт")
             }
@@ -109,6 +115,21 @@ struct WatchConfig: Codable, Equatable, Sendable {
                     throw BarError("Укажите до 32 разных имён дочерних процессов без путей, PID и основных процессов группы")
                 }
             }
+            if let ips = group.ignoreIPs {
+                let values = ips.compactMap(AuditDestination.ip)
+                guard ips.count <= 64, Set(values).count == ips.count else {
+                    throw BarError("Укажите до 64 разных IPv4 или IPv6 без портов и подсетей")
+                }
+                normalized.groups[index].ignoreIPs = values
+            }
+            if let raw = group.ignoreDomains {
+                let values = raw.compactMap(AuditDestination.domain)
+                domains.formUnion(values)
+                guard Set(values).count == raw.count, domains.count <= 64 else {
+                    throw BarError("Укажите разные домены без *, портов и путей. Всего до 64 доменов.")
+                }
+                normalized.groups[index].ignoreDomains = values
+            }
             guard (1...32).contains(group.ports.count), Set(group.ports).count == group.ports.count,
                   group.ports.allSatisfy({ (1...65535).contains($0) }) else {
                 throw BarError("Укажите от 1 до 32 разных портов в диапазоне 1…65535")
@@ -118,7 +139,7 @@ struct WatchConfig: Codable, Equatable, Sendable {
         guard Set(groups.filter(\.enabled).flatMap(\.processes)).count <= 18 else {
             throw BarError("nettop допускает до 18 разных имён процессов в активных группах с учётом моста")
         }
-        return self
+        return normalized
     }
 
     func changing(_ change: WatchChange) throws -> Self {
@@ -145,6 +166,8 @@ struct WatchConfig: Codable, Equatable, Sendable {
             if let mixed = change.auditMixed { next.groups[i].auditMixed = mixed == .warn ? nil : mixed }
             if let direct = change.auditDirect { next.groups[i].auditDirect = direct == .warn ? nil : direct }
             if let list = change.ignoreChildProcesses { next.groups[i].ignoreChildProcesses = list.isEmpty ? nil : list }
+            if let list = change.ignoreIPs { next.groups[i].ignoreIPs = list.isEmpty ? nil : list }
+            if let list = change.ignoreDomains { next.groups[i].ignoreDomains = list.isEmpty ? nil : list }
         }
         return try next.validated()
     }
