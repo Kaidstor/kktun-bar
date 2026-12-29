@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
+source Packaging/version.sh
 if [[ $# -gt 0 ]]; then
     if [[ $# -ne 1 || $1 != --filter ]]; then
         echo 'Usage: ./build.sh [--filter]' >&2
@@ -18,12 +19,11 @@ if [[ $# -gt 0 ]]; then
     filter="$app/Contents/Library/SystemExtensions/ru.kaidstor.kktun-bar.filter.systemextension"
     codesign --verify --deep --strict "$app"
     codesign --verify --strict "$filter"
-    for key in CFBundleVersion CFBundleShortVersionString; do
-        [[ $(plutil -extract "$key" raw "$app/Contents/Info.plist") == $(plutil -extract "$key" raw "$filter/Contents/Info.plist") ]]
-    done
+    verify_bundle_version "$app"
+    verify_bundle_version "$filter"
     service=$(plutil -extract FilterService raw "$app/Contents/Info.plist")
     [[ "$service" == "$(plutil -extract NetworkExtension.NEMachServiceName raw "$filter/Contents/Info.plist")" ]]
-    [[ "$service" == *".v$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" ]]
+    [[ "$service" == *".filter.local.v$release_build" ]]
     printf '%s\n' "$app"
     exit 0
 fi
@@ -37,6 +37,10 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$icons"
 swift Packaging/Icon.swift "$icons"
 iconutil -c icns "$icons" -o "$app/Contents/Resources/AppIcon.icns"
 cp Packaging/Info.plist "$app/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string "$release_version" "$app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$release_build" "$app/Contents/Info.plist"
+plutil -remove FilterService "$app/Contents/Info.plist"
+verify_bundle_version "$app"
 install -m 755 "$bin/KKTunBar" "$app/Contents/MacOS/KKTunBar"
 codesign --force --timestamp=none --options runtime --sign "${SIGN_IDENTITY:--}" "$app"
 codesign --verify --strict --deep "$app"

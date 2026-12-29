@@ -6,9 +6,9 @@
     <key>CFBundleIdentifier</key><string>ru.kaidstor.kktun-bar</string>
     <key>CFBundleExecutable</key><string>KKTunBar</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
-    <key>FilterService</key><string>$(TeamIdentifierPrefix)ru.kaidstor.kktun-bar.filter.v$(CURRENT_PROJECT_VERSION)</string>
-    <key>CFBundleShortVersionString</key><string>1.6.6</string>
-    <key>CFBundleVersion</key><string>28</string>
+    <key>FilterService</key><string>$(TeamIdentifierPrefix)ru.kaidstor.kktun-bar.filter.$(FILTER_VARIANT).v$(CURRENT_PROJECT_VERSION)</string>
+    <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+    <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
     <key>NSSystemExtensionUsageDescription</key><string>Блокировка сетевых обходов для выбранных программ.</string>
     <key>CFBundleDevelopmentRegion</key><string>ru</string>
     <key>CFBundlePackageType</key><string>APPL</string>

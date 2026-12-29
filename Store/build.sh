@@ -2,6 +2,7 @@
 set -euo pipefail
 umask 022
 cd "$(dirname "$0")/.."
+source Packaging/version.sh
 : "${APPLE_TEAM_ID:?Configure your signing team, see SIGNING.md}"
 : "${INSTALLER_IDENTITY:?Set the Mac Installer Distribution identity, see SIGNING.md}"
 dest="$PWD/.build/store"
@@ -27,14 +28,12 @@ app="$archive/Products/Applications/KKTun Bar.app"
 filter="$app/Contents/Library/SystemExtensions/ru.kaidstor.kktun-bar.filter.systemextension"
 codesign --verify --deep --strict "$app"
 codesign --verify --strict "$filter"
-for key in CFBundleVersion CFBundleShortVersionString; do
-    [[ $(plutil -extract "$key" raw "$app/Contents/Info.plist") == $(plutil -extract "$key" raw "$filter/Contents/Info.plist") ]]
-done
+verify_bundle_version "$app"
+verify_bundle_version "$filter"
 service=$(plutil -extract FilterService raw "$app/Contents/Info.plist")
 [[ "$service" == "$(plutil -extract NetworkExtension.NEMachServiceName raw "$filter/Contents/Info.plist")" ]]
-build=$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")
-[[ "$service" == *".v$build" ]]
-pkg="$dest/KKTunBar-$build.pkg"
+[[ "$service" == *".filter.store.v$release_build" ]]
+pkg="$dest/KKTunBar-$release_build.pkg"
 productbuild --component "$app" /Applications --sign "$INSTALLER_IDENTITY" \
     ${installer[@]+"${installer[@]}"} "$pkg"
 pkgutil --check-signature "$pkg"

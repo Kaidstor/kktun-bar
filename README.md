@@ -10,8 +10,9 @@
 
 ```sh
 repo="$(mktemp -d)" &&
-git clone --depth 1 --branch v1.6.6 https://github.com/Kaidstor/kktun-bar.git "$repo" &&
+git clone --no-checkout https://github.com/Kaidstor/kktun-bar.git "$repo" &&
 cd "$repo" &&
+git checkout --detach refs/tags/v1.7.1 &&
 ./install.sh
 ```
 
