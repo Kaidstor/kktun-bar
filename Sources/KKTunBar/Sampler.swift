@@ -195,11 +195,18 @@ private struct LaunchSpec: Sendable {
 }
 
 actor Sampler {
+    private var threads = T3Registry()
+
+    func registerThread(_ registration: T3Registration) {
+        threads.register(registration)
+    }
+
     struct SourceChanged: Error {}
     private var native: NStatClient?
     private var nativeIdleTask: Task<Void, Never>?
     private var retryNative = ContinuousClock.now
     private var watched = [WatchGroup]()
+    private var processCapacity = 0
 
     func suspendNative() {
         nativeIdleTask?.cancel()
@@ -234,12 +241,14 @@ actor Sampler {
     private var profileCache = VPNProfileCache()
     private var idleInstants = [TimeInterval]()
     private var lastPoll = Date.distantPast
-    private var logStamp: Date?
+    private lazy var counterPath = home.appendingPathComponent(".local/state/kktun-agy/traffic.sock").path
+    private lazy var logPath = home.appendingPathComponent(".local/state/kktun-agy/ru.kaidstor.kktun-agy-connect.stderr.log").path
+    private var logStamp: stat?
     private var cachedConnect: Date?
 
-    private func counters(pid: Int?) -> ProxyCounters? {
+    private func counters(pid: Int?, whileWaiting: () -> Void = {}) -> ProxyCounters? {
         guard let pid else { return nil }
-        return ProxyCounters.read(path: home.appendingPathComponent(".local/state/kktun-agy/traffic.sock").path, pid: pid)
+        return ProxyCounters.read(path: counterPath, pid: pid, whileWaiting: whileWaiting)
     }
 
     private static func runningName(home: URL) async -> String? {
@@ -252,11 +261,13 @@ actor Sampler {
     }
 
     private func recentConnect() -> Date? {
-        let url = home.appendingPathComponent(".local/state/kktun-agy/ru.kaidstor.kktun-agy-connect.stderr.log")
-        let stamp = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-        if let stamp, stamp == logStamp { return cachedConnect }
+        var stamp = stat()
+        guard stat(logPath, &stamp) == 0 else { logStamp = nil; return nil }
+        if let old = logStamp, old.st_dev == stamp.st_dev, old.st_ino == stamp.st_ino,
+           old.st_size == stamp.st_size, old.st_mtimespec.tv_sec == stamp.st_mtimespec.tv_sec,
+           old.st_mtimespec.tv_nsec == stamp.st_mtimespec.tv_nsec { return cachedConnect }
         logStamp = nil
-        guard let log = try? FileHandle(forReadingFrom: url) else { return nil }
+        guard let log = FileHandle(forReadingAtPath: logPath) else { return nil }
         defer { try? log.close() }
         guard let end = try? log.seekToEnd(), end > 0 else { return nil }
         try? log.seek(toOffset: end - min(end, 4096))
@@ -389,12 +400,11 @@ actor Sampler {
         (stream ? ["-s", "1"] : []) + processes.flatMap { ["-p", $0] }
     }
 
-    static func nettopNetwork(_ raw: String, scope: AuditScope?, auditing: Bool, http: Int?, socks: Int?) -> Network? {
+    static func nettopNetwork(_ raw: String, scope: AuditScope?, http: Int?, socks: Int?) -> Network? {
         guard let scope else { return Network.parse(raw) }
-        let names = scope.selectedNames(includingChildren: auditing)
-        let allowed = Set(names.keys).union([http, socks].compactMap { $0 })
+        let allowed = Set(scope.names.keys).union([http, socks].compactMap { $0 })
         guard var network = Network.parse(raw, allowed: allowed) else { return nil }
-        network.owners.merge(names) { _, resolved in resolved }
+        network.owners.merge(scope.names) { _, resolved in resolved }
         return network
     }
 
@@ -435,7 +445,8 @@ actor Sampler {
         var runningError = false
         if needBridgeScan || tryNative {
             do {
-                runningCache = try AuditScope.runningProcesses(at: now, detectClaude: detectClaude)
+                runningCache = try AuditScope.runningProcesses(at: now, detectClaude: detectClaude,
+                                                              capacity: &processCapacity)
             } catch {
                 runningError = true
             }
@@ -460,16 +471,19 @@ actor Sampler {
         }
         var scope: AuditScope?
         var snapshot: Network?
+        var interfaces: AuditScope.Interfaces?
         if tryNative {
             if let runningCache, !runningError {
-                let current = AuditScope.capture(groups: groups, running: runningCache)
+                let current = AuditScope.capture(groups: groups, running: runningCache, includingChildren: previous.auditing)
                 do {
                     if native == nil { native = try NStatClient() }
-                    let names = current.selectedNames(includingChildren: previous.auditing)
-                    snapshot = try native?.read(names: names, http: http, socks: socks)
+                    // A rescan can change homeIP while awaiting the overlay lookup below.
+                    if previous.audit.enabled && !rescan { interfaces = AuditScope.interfaces(for: homeIP) }
+                    snapshot = try native?.read(names: current.names, http: http, socks: socks, devices: interfaces?.names)
                     touchNative()
                     if previous.auditing { scope = current }
                 } catch {
+                    interfaces = nil
                     suspendNative()
                     retryNative = .now.advanced(by: .seconds(60))
                 }
@@ -491,18 +505,25 @@ actor Sampler {
                 raw = try await runAsync("/usr/bin/nettop", Self.nettopArguments(names, stream: false))
             }
             if Self.needsPIDFilter(previous) {
-                if let runningCache, frame == nil {
-                    scope = AuditScope.capture(groups: groups, running: runningCache)
+                if runningCache == nil || frame != nil {
+                    runningCache = try? AuditScope.runningProcesses(at: frame?.date ?? Date(), detectClaude: detectClaude,
+                                                                   capacity: &processCapacity)
+                }
+                if let runningCache {
+                    scope = AuditScope.capture(groups: groups, running: runningCache, includingChildren: previous.auditing)
                 } else {
-                    scope = AuditScope.capture(groups: groups, at: frame?.date ?? Date())
+                    scope = AuditScope(error: "Не удалось получить дерево процессов")
                 }
             }
             guard previous.auditing || scope?.error == nil,
-                  let parsed = Self.nettopNetwork(raw, scope: scope, auditing: previous.auditing,
-                                                  http: http, socks: socks) else { throw ReadError.invalidOutput }
+                  let parsed = Self.nettopNetwork(raw, scope: scope, http: http, socks: socks)
+            else { throw ReadError.invalidOutput }
             network = parsed
         }
-        let current = counters(pid: socks)
+        var currentVPN: VPN?
+        let current = counters(pid: socks) {
+            if !rescan && vpnScanned { currentVPN = vpnStatus() }
+        }
         var result = Sample(network: network, httpPID: http, socksPID: socks, counters: current)
         result.lastConnect = recentConnect()
         if rescan || !vpnScanned {
@@ -520,12 +541,17 @@ actor Sampler {
         }
         if previous.audit.enabled {
             if localNames == nil { localNames = AuditScope.localNames() }
+            if var current = scope, let runningCache, current.error == nil {
+                threads.attach(to: &current, processes: runningCache, network: network,
+                               sampledAt: min(frame?.date ?? now, now))
+                scope = current
+            }
             result.scope = scope ?? AuditScope()
-            result.scope?.homeDevice = AuditScope.tunnel(for: homeIP)
+            result.scope?.homeDevice = (interfaces ?? AuditScope.interfaces(for: homeIP))?.homeDevice
             result.scope?.homeHosts = hosts
             result.scope?.hostnames = localNames ?? [:]
         }
-        let connection = vpnStatus()
+        let connection = currentVPN ?? vpnStatus()
         if let hit = profileCache.cached(connection, at: result.date) {
             result.vpn = hit
         } else {

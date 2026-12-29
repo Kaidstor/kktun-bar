@@ -156,6 +156,11 @@ final class Monitor: ObservableObject {
         })
     }
 
+    func registerThread(_ registration: T3Registration) {
+        guard snapshot.auditing else { return }
+        Task { await sampler.registerThread(registration) }
+    }
+
     func clearAudit() {
         guard snapshot.audit.enabled else { return }
         auditRevision += 1

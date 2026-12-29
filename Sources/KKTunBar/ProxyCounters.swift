@@ -36,7 +36,7 @@ struct ProxyCounters: Decodable, Sendable {
         return value
     }
 
-    static func read(path: String, pid: Int) -> Self? {
+    static func read(path: String, pid: Int, whileWaiting: () -> Void = {}) -> Self? {
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
@@ -54,6 +54,7 @@ struct ProxyCounters: Decodable, Sendable {
         }
         guard result == 0 || errno == EINPROGRESS else { return nil }
         var event = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        whileWaiting()
         let deadline = ProcessInfo.processInfo.systemUptime + 0.15
         var data = Data()
         var buf = [UInt8](repeating: 0, count: 1024)

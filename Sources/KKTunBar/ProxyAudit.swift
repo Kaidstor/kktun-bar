@@ -8,6 +8,12 @@ struct AuditTotal: Codable {
     var active = 0
     var connections = 0
     var bytes = Bytes()
+
+    fileprivate mutating func record(delta: Bytes, isNew: Bool, isActive: Bool) {
+        if isNew { connections += 1 }
+        if isActive { active += 1 }
+        bytes = bytes + delta
+    }
 }
 
 struct AuditFlow: Identifiable, Codable {
@@ -29,6 +35,7 @@ struct AuditFlow: Identifiable, Codable {
     let expected: Expectation
     var hostname: String?
     var nameSource: String?
+    var thread: T3Thread?
     let firstSeen: Date
     var lastSeen: Date
     var bytes = Bytes()
@@ -38,10 +45,10 @@ struct AuditFlow: Identifiable, Codable {
     private(set) var ignoredBy: String?
 
     mutating func classify(usedBridge: Bool) {
-        let publicVPN = vpnName != nil && SocketDestination.isPublic(address) == true
         if route == .direct && expected != .direct {
             reason = .direct
-        } else if (route == .kkproxy || publicVPN) && expected == .any && usedBridge {
+        } else if expected == .any && usedBridge &&
+                  (route == .kkproxy || (vpnName != nil && SocketDestination.isPublic(address) == true)) {
             reason = .mixed
         } else if route.deviation(expected: expected, port: port) || (vpnName != nil && expected != .any) {
             reason = .unexpectedRoute
@@ -62,7 +69,7 @@ struct AuditFlow: Identifiable, Codable {
                 }
             } else {
                 // A later DNS rotation must not change which closed connections were exceptions.
-                matches = matches.filter { domains.contains($0.key) }
+                if !matches.isEmpty { matches = matches.filter { domains.contains($0.key) } }
                 for name in domains where active || matches[name] == nil {
                     if let addresses = dns[name], !addresses.isEmpty {
                         matches[name] = addresses.contains(ip)
@@ -74,7 +81,7 @@ struct AuditFlow: Identifiable, Codable {
                     ignoredBy = "dns:" + name
                 }
             }
-        } else {
+        } else if !matches.isEmpty {
             matches.removeAll()
         }
         if ignoredBy == nil && pid != rootPID {
@@ -173,17 +180,26 @@ struct ProxyAudit: Sendable {
     }
 
     private struct Socket: Hashable {
-        let group: String
+        let pid: Int
         let root: Int
         let started: Int64
-        let id: String
+        let local: String
+        let remote: String
+        let transport: String
+        let group: String
     }
 
     private struct Prior {
-        let counters: Bytes
+        var counters: Bytes
         var flow: AuditFlow
-        let childNames: [String]
+        var childNames: [String]
         var matches = [String: Bool]()
+        var seen: UInt64 = 0
+
+        func continues(_ row: Connection, route: AuditRoute, vpnName: String?) -> Bool {
+            flow.route == route && flow.device == row.device && flow.vpnName == vpnName &&
+                row.bytes.down >= counters.down && row.bytes.up >= counters.up
+        }
     }
 
     private(set) var enabled = false
@@ -199,6 +215,7 @@ struct ProxyAudit: Sendable {
     private var incidents = [Prior]()
     private(set) var dns = [String: Set<String>]()
     private var serial = 0
+    private var tick: UInt64 = 0
 
     mutating func updateDNS(_ answers: [String: Set<String>], groups: [WatchGroup]) {
         guard enabled, answers != dns else { return }
@@ -261,70 +278,106 @@ struct ProxyAudit: Sendable {
             }
         }
         let byName = Dictionary(uniqueKeysWithValues: groups.map { ($0.name, $0) })
-        // nettop may list a helper's VPN socket before its parent's connection to the bridge.
-        bridgedRoots.formIntersection(scope.owners.values.joined().map(\.identity))
-        let rows = contiguous ? sample.network.finished + sample.network.connections : sample.network.connections
-        for row in rows where row.established && row.viaBridge {
-            guard row.remote == "127.0.0.1:10820" ? http : socks, let owners = scope.owners[row.pid] else { continue }
-            bridgedRoots.formUnion(owners.map(\.identity))
+        let finished = contiguous ? sample.network.finished : []
+        let batches = [finished, sample.network.connections]
+        // A helper's VPN socket can precede its parent's connection to the bridge.
+        if !bridgedRoots.isEmpty {
+            bridgedRoots.formIntersection(scope.owners.values.joined().lazy.map(\.identity))
         }
-        var next = [Socket: Prior]()
-        for key in totals.keys { totals[key]?.active = 0 }
-        for row in rows where row.established {
-            guard let owners = scope.owners[row.pid], let destination = SocketDestination(row) else { continue }
-            let route = destination.route(row, scope: scope, vpn: sample.vpn, http: http, socks: socks)
-            let vpnName = route == .otherTunnel ? sample.tunnelNames[row.device] : nil
-            let overlayName = route == .homeKai ? scope.homeHosts[destination.host] : nil
-            let hostname = overlayName ?? scope.hostnames[destination.host]
-            for owner in owners {
-                guard let group = byName[owner.group] else { continue }
-                let key = Key(group: owner.group, route: route, vpnName: vpnName)
-                let socket = Socket(group: owner.group, root: owner.rootPID, started: owner.started,
-                                    id: "\(row.pid)/\(row.transport)/\(row.local)/\(row.remote)")
-                guard next[socket] == nil else { continue }
-                var total = totals[key] ?? AuditTotal(group: owner.group, route: route, vpnName: vpnName)
-                let previous = active.removeValue(forKey: socket)
-                var flow: AuditFlow
-                let delta: Bytes
-                if let previous, contiguous, previous.flow.route == route, previous.flow.device == row.device,
-                   previous.flow.vpnName == vpnName,
-                   row.bytes.down >= previous.counters.down, row.bytes.up >= previous.counters.up {
-                    flow = previous.flow
-                    flow.lastSeen = sample.date
-                    delta = row.bytes.since(previous.counters)
-                } else {
-                    if let previous { archive(previous) }
-                    serial += 1
-                    total.connections += 1
-                    let process = scope.names[row.pid] == ClaudeCode.name ? ClaudeCode.name : row.process
-                    flow = AuditFlow(id: serial, group: owner.group, root: owner.root, rootPID: owner.rootPID,
-                                     process: process, pid: row.pid, transport: row.transport,
-                                     address: destination.host, port: destination.port, device: row.device,
-                                     route: route, vpnName: vpnName, expected: group.expected, hostname: hostname,
-                                     nameSource: hostname == nil ? nil : (overlayName == nil ? "hosts" : "homeKai"),
-                                     firstSeen: sample.date, lastSeen: sample.date)
-                    // The initial snapshot and a change of route must not charge lifetime bytes to the new route.
-                    delta = contiguous && previous == nil && sampledGroups.contains(owner.group) ? row.bytes : Bytes()
+        if http || socks {
+            for rows in batches {
+                for row in rows where row.established && row.viaBridge {
+                    guard row.remote == "127.0.0.1:10820" ? http : socks,
+                          let owners = scope.owners[row.pid] else { continue }
+                    for owner in owners { bridgedRoots.insert(owner.identity) }
                 }
-                total.bytes = total.bytes + delta
-                flow.classify(usedBridge: bridgedRoots.contains(owner.identity))
-                flow.bytes = flow.bytes + delta
-                var prior = Prior(counters: row.bytes, flow: flow, childNames: owner.childNames)
-                prior.flow.apply(group, childNames: owner.childNames, dns: dns, matches: &prior.matches)
-                if row.finished {
-                    archive(prior)
-                } else {
-                    total.active += 1
-                    next[socket] = prior
-                }
-                totals[key] = total
             }
         }
-        for previous in active.values { archive(previous) }
+
+        tick &+= 1
+        var live = 0
+        for index in totals.indices { totals.values[index].active = 0 }
+        // Finish the old socket first. A new one may reuse the same addresses in this sample.
+        for rows in batches {
+            for row in rows where row.established {
+                guard let owners = scope.owners[row.pid], let destination = SocketDestination(row) else { continue }
+                let route = destination.route(row, scope: scope, vpn: sample.vpn, http: http, socks: socks)
+                let vpnName = route == .otherTunnel ? sample.tunnelNames[row.device] : nil
+                for owner in owners {
+                    guard let group = byName[owner.group] else { continue }
+                    let socket = Socket(pid: row.pid, root: owner.rootPID, started: owner.started,
+                                        local: row.local, remote: row.remote,
+                                        transport: row.transport, group: owner.group)
+                    let slot = active.index(forKey: socket)
+                    if let slot, active.values[slot].seen == tick { continue }
+                    func record(_ prior: inout Prior, delta: Bytes) {
+                        prior.seen = tick
+                        prior.counters = row.bytes
+                        prior.childNames = owner.childNames
+                        prior.flow.lastSeen = sample.date
+                        if prior.flow.thread == nil && owner.rootPID != row.pid { prior.flow.thread = scope.threads[row.pid] }
+                        let usedBridge = group.expected == .any && (route == .kkproxy || vpnName != nil) &&
+                            !bridgedRoots.isEmpty && bridgedRoots.contains(owner.identity)
+                        prior.flow.classify(usedBridge: usedBridge)
+                        prior.flow.bytes = prior.flow.bytes + delta
+                        prior.flow.apply(group, childNames: prior.childNames, dns: dns, matches: &prior.matches)
+                    }
+
+                    let delta: Bytes
+                    let isNew: Bool
+                    if let slot, contiguous, active.values[slot].continues(row, route: route, vpnName: vpnName) {
+                        isNew = false
+                        delta = row.bytes.since(active.values[slot].counters)
+                        record(&active.values[slot], delta: delta)
+                        if row.finished { archive(active.remove(at: slot).value) }
+                    } else {
+                        isNew = true
+                        if let slot {
+                            let previous = row.finished ? active.remove(at: slot).value : active.values[slot]
+                            archive(previous)
+                        }
+                        // A first sample, counter reset or route change is a new baseline.
+                        delta = contiguous && slot == nil && sampledGroups.contains(owner.group) ? row.bytes : Bytes()
+                        serial += 1
+                        let overlay = route == .homeKai ? scope.homeHosts[destination.host] : nil
+                        let hostname = overlay ?? scope.hostnames[destination.host]
+                        let process = scope.names[row.pid] == ClaudeCode.name ? ClaudeCode.name : row.process
+                        let flow = AuditFlow(id: serial, group: owner.group, root: owner.root, rootPID: owner.rootPID,
+                                             process: process, pid: row.pid, transport: row.transport,
+                                             address: destination.host, port: destination.port, device: row.device,
+                                             route: route, vpnName: vpnName, expected: group.expected, hostname: hostname,
+                                             nameSource: hostname == nil ? nil : (overlay == nil ? "hosts" : "homeKai"),
+                                             firstSeen: sample.date, lastSeen: sample.date)
+                        var prior = Prior(counters: row.bytes, flow: flow, childNames: owner.childNames)
+                        record(&prior, delta: delta)
+                        if row.finished { archive(prior) }
+                        else if let slot { active.values[slot] = prior }
+                        else { active[socket] = prior }
+                    }
+                    if !row.finished { live += 1 }
+                    let key = Key(group: owner.group, route: route, vpnName: vpnName)
+                    totals[key, default: AuditTotal(group: owner.group, route: route, vpnName: vpnName)]
+                        .record(delta: delta, isNew: isNew, isActive: !row.finished)
+                }
+            }
+        }
+        if live == 0 {
+            for prior in active.values { archive(prior) }
+            active.removeAll()
+        } else if live < active.count {
+            var stale = [Socket]()
+            stale.reserveCapacity(active.count - live)
+            for index in active.indices where active.values[index].seen != tick {
+                stale.append(active.keys[index])
+            }
+            for socket in stale {
+                if let prior = active.removeValue(forKey: socket) { archive(prior) }
+            }
+        }
         if incidents.count > 128 { incidents.removeFirst(incidents.count - 128) }
         if closed.count > 128 { closed.removeFirst(closed.count - 128) }
-        active = next
-        sampledGroups = Set(byName.keys)
+        sampledGroups.removeAll(keepingCapacity: true)
+        for group in groups { sampledGroups.insert(group.name) }
         sampledAt = sample.date
     }
 
@@ -332,13 +385,39 @@ struct ProxyAudit: Sendable {
         guard enabled else { return AuditReport(enabled: false) }
         var result = AuditReport(enabled: true, sampledAt: sampledAt, issue: problem ?? issue,
                                  processes: processes, children: children)
-        result.totals = totals.values.sorted { ($0.group, $0.route.rawValue, $0.title) < ($1.group, $1.route.rawValue, $1.title) }
-        let current = active.values.map(\.flow)
-        let alerts = current.filter(\.alert) + incidents.map(\.flow)
-        result.alerts = alerts.count
-        result.latestAlert = alerts.max { ($0.lastSeen, $0.id) < ($1.lastSeen, $1.id) }
+        result.totals = totals.values.sorted {
+            if $0.group != $1.group { return $0.group < $1.group }
+            if $0.route.rawValue != $1.route.rawValue { return $0.route.rawValue < $1.route.rawValue }
+            return $0.title < $1.title
+        }
+        result.alerts = incidents.count
+        var bestActive: Dictionary<Socket, Prior>.Index?
+        var bestIncident: Int?
+        var bestSeen = -Double.infinity
+        var bestID = Int.min
+        func newest(_ seen: TimeInterval, _ id: Int) -> Bool {
+            guard seen > bestSeen || (seen == bestSeen && id > bestID) else { return false }
+            bestSeen = seen
+            bestID = id
+            return true
+        }
+        for index in active.indices where active.values[index].flow.alert {
+            result.alerts += 1
+            if newest(active.values[index].flow.lastSeen.timeIntervalSinceReferenceDate, active.values[index].flow.id) {
+                bestActive = index
+            }
+        }
+        for index in incidents.indices {
+            if newest(incidents[index].flow.lastSeen.timeIntervalSinceReferenceDate, incidents[index].flow.id) {
+                bestIncident = index
+            }
+        }
+        if let bestIncident { result.latestAlert = incidents[bestIncident].flow }
+        else if let bestActive { result.latestAlert = active.values[bestActive].flow }
         if history {
-            let recent = (current + incidents.map(\.flow) + closed.map(\.flow)).sorted { ($0.lastSeen, $0.id) > ($1.lastSeen, $1.id) }
+            let recent = (active.values.map(\.flow) + incidents.map(\.flow) + closed.map(\.flow)).sorted {
+                ($0.lastSeen, $0.id) > ($1.lastSeen, $1.id)
+            }
             let priority = recent.filter(\.alert).prefix(128)
             let rest = recent.filter { !$0.alert }.prefix(128)
             result.history = (Array(priority) + Array(rest)).sorted { ($0.lastSeen, $0.id) > ($1.lastSeen, $1.id) }

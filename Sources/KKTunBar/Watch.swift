@@ -77,7 +77,7 @@ struct WatchGroup: Codable, Equatable, Sendable {
 
     func matches(_ row: Connection, owner: String? = nil) -> Bool {
         guard row.established, processes.contains(owner ?? row.process),
-              let port = SocketDestination(row)?.port, ports.contains(port) else { return false }
+              let port = SocketDestination.port(of: row), ports.contains(port) else { return false }
         return (port != 10819 && port != 10820) || row.viaBridge
     }
 }

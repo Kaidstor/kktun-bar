@@ -11,9 +11,12 @@ struct NStatBatch {
     let allowed: Set<Int>
     private(set) var updates = 0
     private var rows = [UInt64: Connection]()
-    private var devices = [UInt32: String]()
+    private var devices: [UInt32: String]?
 
-    init(allowed: Set<Int>) { self.allowed = allowed }
+    init(allowed: Set<Int>, devices: [UInt32: String]? = nil) {
+        self.allowed = allowed
+        self.devices = devices
+    }
 
     mutating func receive(_ buffer: UnsafeRawBufferPointer, context: UInt64) throws -> Reply {
         var offset = 0
@@ -57,12 +60,6 @@ struct NStatBatch {
         let nameOffset = tcpLayout ? 196 : 132
         let name = String(decoding: d[nameOffset..<(nameOffset + 64)].prefix { $0 != 0 }, as: UTF8.self)
         let idx = d.loadUnaligned(fromByteOffset: tcpLayout ? 72 : 112, as: UInt32.self)
-        if idx != 0, devices[idx] == nil {
-            var buf = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
-            if if_indextoname(idx, &buf) != nil {
-                devices[idx] = buf.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
-            }
-        }
         let base = tcpLayout ? 124 : 56
         let local = try Self.address(d, base)
         let remote = try Self.address(d, base + 28)
@@ -78,9 +75,26 @@ struct NStatBatch {
         // A final event supersedes any live record already seen in this batch.
         if rows[key]?.finished == true && !finished { return }
         rows[key] = Connection(process: name, pid: pid, transport: proto, local: local, remote: remote,
-                               device: devices[idx] ?? "", state: state == TSI_S_LISTEN ? "Listen" :
+                               device: deviceName(idx), state: state == TSI_S_LISTEN ? "Listen" :
                                    state == TSI_S_ESTABLISHED || halfClosed ? "Established" : "",
                                bytes: bytes, finished: finished)
+    }
+
+    private mutating func deviceName(_ index: UInt32) -> String {
+        guard index != 0 else { return "" }
+        if devices == nil {
+            var map = [UInt32: String]()
+            if let list = if_nameindex() {
+                defer { if_freenameindex(list) }
+                var entry = list
+                while entry.pointee.if_index != 0, let name = entry.pointee.if_name {
+                    map[entry.pointee.if_index] = String(cString: name)
+                    entry = entry.advanced(by: 1)
+                }
+            }
+            devices = map
+        }
+        return devices?[index] ?? ""
     }
 
     private static func address(_ d: UnsafeRawBufferPointer, _ start: Int) throws -> String {
@@ -173,12 +187,7 @@ final class NStatClient {
                 guard sent == length else { throw NStatError.incomplete }
                 resend = false
             }
-            let remaining = deadline - ProcessInfo.processInfo.systemUptime
-            guard remaining > 0 else { throw NStatError.incomplete }
-            var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            if poll(&p, 1, Int32(remaining * 1000)) != 1 { throw NStatError.incomplete }
-            let n = buffer.withUnsafeMutableBytes { recv(fd, $0.baseAddress, $0.count, 0) }
-            guard n >= 16, n < buffer.count else { throw NStatError.incompatible }
+            let n = try Self.receivePacket(fd: fd, into: &buffer, deadline: deadline)
             let reply = try buffer.withUnsafeBytes {
                 try batch.receive(UnsafeRawBufferPointer(rebasing: $0[..<n]), context: context)
             }
@@ -191,8 +200,33 @@ final class NStatClient {
         throw NStatError.incomplete
     }
 
-    func read(names: [Int: String], http: Int?, socks: Int?) throws -> Network {
-        var batch = NStatBatch(allowed: Set(names.keys).union([http, socks].compactMap { $0 }))
+    static func receivePacket(fd: Int32, into buffer: inout [UInt8], deadline: TimeInterval) throws -> Int {
+        try buffer.withUnsafeMutableBytes { ptr in
+            // Readiness can change after poll. Every retry shares the original request deadline.
+            while ProcessInfo.processInfo.systemUptime < deadline {
+                let n = recv(fd, ptr.baseAddress, ptr.count, MSG_DONTWAIT)
+                if n >= 0 {
+                    guard n >= 16, n < ptr.count else { throw NStatError.incompatible }
+                    return n
+                }
+                let error = errno
+                if error == EINTR { continue }
+                guard error == EAGAIN || error == EWOULDBLOCK else { throw NStatError.incompatible }
+
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { break }
+                let timeout = Int32(min(ceil(remaining * 1000), Double(Int32.max)))
+                var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let ready = poll(&p, 1, timeout)
+                if ready < 0 && errno == EINTR { continue }
+                guard ready == 1, p.revents & Int16(POLLIN) != 0 else { break }
+            }
+            throw NStatError.incomplete
+        }
+    }
+
+    func read(names: [Int: String], http: Int?, socks: Int?, devices: [UInt32: String]? = nil) throws -> Network {
+        var batch = NStatBatch(allowed: Set(names.keys).union([http, socks].compactMap { $0 }), devices: devices)
         try request(1007, payload: [.max], into: &batch)
         let now = Date()
         let fresh = lastRead.map { (0...16).contains(now.timeIntervalSince($0)) } ?? false

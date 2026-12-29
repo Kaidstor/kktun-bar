@@ -16,7 +16,8 @@ private func complete(_ flags: UInt16 = 0) -> Data {
 }
 
 private func update(id: UInt64 = 10, pid: UInt32 = 55, down: UInt64 = 10, up: UInt64 = 20,
-                    state: UInt32 = 4, closed: Bool = false, udp: Bool = false) -> Data {
+                    state: UInt32 = 4, closed: Bool = false, udp: Bool = false,
+                    ifIndex: UInt32 = 0) -> Data {
     var data = Data(count: 512)
     store(UInt32(10006), at: 8, in: &data)
     store(UInt16(data.count), at: 12, in: &data)
@@ -25,6 +26,7 @@ private func update(id: UInt64 = 10, pid: UInt32 = 55, down: UInt64 = 10, up: UI
     store(down, at: 40, in: &data)
     store(up, at: 56, in: &data)
     store(UInt32(udp ? 4 : 2), at: 144, in: &data)
+    store(ifIndex, at: udp ? 264 : 224, in: &data)
     if !udp { store(state, at: 228, in: &data) }
     store(pid, at: udp ? 280 : 268, in: &data)
     let name = udp ? 284 : 348
@@ -123,4 +125,31 @@ private func decode(_ data: Data, retired: inout Set<UInt64>) throws -> Network 
     provider.update(Sample(network: net))
     #expect(provider.running && provider.count == 1)
     #expect(net.connections.first?.process == full)
+}
+
+@Test func nativeDoesNotInheritAnInterfaceForAnUnknownIndex() throws {
+    let loopback = if_nametoindex("lo0")
+    try #require(loopback != 0)
+    let payload = update(id: 1, ifIndex: loopback) + update(id: 2, udp: true, ifIndex: .max)
+        + update(id: 3, udp: true, ifIndex: loopback) + update(id: 4, ifIndex: 0)
+    var retired = Set<UInt64>()
+    let net = try decode(payload, retired: &retired)
+    #expect(net.connections.map(\.device).sorted() == ["", "", "lo0", "lo0"])
+}
+
+@Test func nativeDeadlineStillAppliesToAlreadyQueuedDatagrams() throws {
+    var fds: [Int32] = [-1, -1]
+    try #require(socketpair(AF_UNIX, SOCK_DGRAM, 0, &fds) == 0)
+    defer { close(fds[0]); close(fds[1]) }
+    try #require(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0)
+    let ready = [UInt8](1...20)
+    let written = ready.withUnsafeBytes { send(fds[1], $0.baseAddress, $0.count, 0) }
+    try #require(written == ready.count)
+    var buffer = [UInt8](repeating: 0, count: 32)
+    #expect(throws: NStatError.incomplete) {
+        _ = try NStatClient.receivePacket(fd: fds[0], into: &buffer, deadline: 0)
+    }
+    let count = try NStatClient.receivePacket(fd: fds[0], into: &buffer,
+                                              deadline: ProcessInfo.processInfo.systemUptime + 0.5)
+    #expect(Array(buffer[..<count]) == ready)
 }

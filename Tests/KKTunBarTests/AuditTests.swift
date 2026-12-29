@@ -82,6 +82,35 @@ private func monitored() -> Snapshot {
     #expect(SocketDestination(row("*.*", "en0", transport: "udp6", state: "")) == nil)
 }
 
+@Test func portFilterAndAuditAgreeOnScopedAndInvalidEndpoints() throws {
+    let scoped = row("[fe80::1%en0]:+443", "en0", transport: "tcp6")
+    let target = try #require(SocketDestination(scoped))
+    #expect(target.host == "fe80::1" && target.port == 443)
+    let watch = WatchGroup(name: "test", processes: ["helper"])
+    #expect(watch.matches(scoped))
+    for endpoint in ["[%en0]:443", "[*]:443", "[::1]:65536", "[::1]:99999999999999999999999999999"] {
+        let conn = row(endpoint, "en0", transport: "tcp6")
+        #expect(SocketDestination(conn) == nil)
+        #expect(SocketDestination.port(of: conn) == nil)
+    }
+}
+
+@Test func rootSelectionIncludesNestedRootsAndSkipsDisabledGroups() {
+    let disabled = WatchGroup(name: "Off", processes: ["node"], enabled: false)
+    let scope = AuditScope.capture(groups: [group, disabled], running: tree, includingChildren: false)
+    #expect(scope.names == [11: "editor", 14: "embedded"])
+}
+
+@Test func processScanRecoversWhenTheCachedCapacityIsTooSmall() throws {
+    var capacity = 1
+    let pid = Int(getpid())
+    let resized = try AuditScope.runningProcesses(at: .distantFuture, detectClaude: false, capacity: &capacity)
+    let current = try #require(resized[pid])
+    #expect(capacity > resized.count)
+    let next = try AuditScope.runningProcesses(at: .distantFuture, detectClaude: false, capacity: &capacity)
+    #expect(next[pid]?.started == current.started)
+}
+
 @Test func directHistorySurvivesClosureWithoutDoubleCountingOrCrossingInterfaces() throws {
     var s = monitored()
     let remote = "8.8.8.8:853"

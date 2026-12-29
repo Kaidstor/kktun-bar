@@ -53,7 +53,9 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             return
         }
         do {
-            control = try ControlSocket { [model] command in try await model.handle(command) }
+            control = try ControlSocket(registration: { [model] in model.registerThread($0) }) {
+                [model] command in try await model.handle(command)
+            }
         } catch {
             model.notice = (error as? BarError)?.description ?? "Локальный API недоступен"
         }

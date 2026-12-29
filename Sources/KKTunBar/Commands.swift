@@ -256,7 +256,8 @@ struct ControlReply: Codable {
                     let time = flow.lastSeen.formatted(date: .omitted, time: .standard)
                     let peer = flow.nameSource == "ptr" ? "\(flow.address):\(flow.port) · PTR \(flow.hostname ?? "")" : flow.target
                     let reason = flow.explanation.map { " · \($0)" } ?? ""
-                    lines.append("\(flow.alert ? "⚠ " : "")\(time) · \(flow.group) · \(flow.origin) · \(flow.routeTitle) · \(flow.device) · \(peer) · ↓ \(Bytes.format(flow.bytes.down)) ↑ \(Bytes.format(flow.bytes.up))\(reason)")
+                    let thread = flow.thread.map { " · T3 · " + $0.title } ?? ""
+                    lines.append("\(flow.alert ? "⚠ " : "")\(time) · \(flow.group) · \(flow.origin)\(thread) · \(flow.routeTitle) · \(flow.device) · \(peer) · ↓ \(Bytes.format(flow.bytes.down)) ↑ \(Bytes.format(flow.bytes.up))\(reason)")
                 }
             }
         }

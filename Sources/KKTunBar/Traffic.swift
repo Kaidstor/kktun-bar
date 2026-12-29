@@ -63,44 +63,121 @@ struct Network: Sendable {
     // nettop prefixes each block of sockets with process.pid, including processes
     // with no sockets. Never attribute rows after an unknown owner to the previous one.
     static func parse(_ output: String, allowed: Set<Int>? = nil) -> Network? {
-        var result = Network()
-        var owner: (String, Int)?
-        var columns: [String: Int] = [:]
-        for line in output.split(whereSeparator: \.isNewline) {
-            let fields = line.split(separator: ",", omittingEmptySubsequences: false)
-            let name = String(fields[0]).trimmingCharacters(in: .whitespaces)
-            if name.isEmpty {
-                owner = nil
-                for (i, label) in fields.enumerated() where !label.isEmpty { columns[String(label)] = i }
-                continue
+        var raw = output
+        return raw.withUTF8 { buf in
+            let count = buf.count
+
+            // A terminal can expand a socket's CR LF to CR CR LF. Empty lines must not reset the owner.
+            @inline(__always)
+            func newlineLength(at index: Int) -> Int {
+                let b = buf[index]
+                if b > 0x0D && b < 0x80 { return 0 }
+                if b >= 0x0A && b <= 0x0D { return 1 }
+                if b == 0xC2, index + 1 < count, buf[index + 1] == 0x85 { return 2 }
+                if b == 0xE2, index + 2 < count, buf[index + 1] == 0x80,
+                   buf[index + 2] == 0xA8 || buf[index + 2] == 0xA9 { return 3 }
+                return 0
             }
-            guard (name.hasPrefix("tcp") || name.hasPrefix("udp")), name.contains("<->") else {
-                owner = nil
-                if let dot = name.lastIndex(of: "."), let pid = Int(name[name.index(after: dot)...]),
-                   allowed?.contains(pid) ?? true {
-                    let app = String(name[..<dot])
+
+            var result = Network()
+            var deviceColumn: Int?, stateColumn: Int?, downColumn: Int?, upColumn: Int?
+            var owner: (String, Int)?
+            let comma = UInt8(ascii: ",")
+            let space = UInt8(ascii: " ")
+            let tab = UInt8(ascii: "\t")
+
+            func string(_ start: Int, _ end: Int) -> String {
+                String(decoding: buf[start..<end], as: UTF8.self)
+            }
+
+            func arrow(_ start: Int, _ end: Int) -> Int? {
+                guard end - start >= 6 else { return nil }
+                switch (buf[start], buf[start + 1], buf[start + 2]) {
+                case (UInt8(ascii: "t"), UInt8(ascii: "c"), UInt8(ascii: "p")),
+                     (UInt8(ascii: "u"), UInt8(ascii: "d"), UInt8(ascii: "p")): break
+                default: return nil
+                }
+                for p in (start + 3)..<(end - 2) where buf[p] == UInt8(ascii: "<") {
+                    guard buf[p + 1] == UInt8(ascii: "-"), buf[p + 2] == UInt8(ascii: ">") else { continue }
+                    // A combining mark can be part of the preceding character in a process name.
+                    if buf[start + 3] >= 128 || (p + 3 < end && buf[p + 3] >= 128) {
+                        let name = string(start, end)
+                        guard name.hasPrefix("tcp") || name.hasPrefix("udp"),
+                              let pair = name.range(of: "<->") else { return nil }
+                        return start + name[..<pair.lowerBound].utf8.count
+                    }
+                    return p
+                }
+                return nil
+            }
+
+            var index = 0
+            while index < count {
+                var lo = index
+                while index < count, buf[index] != comma, newlineLength(at: index) == 0 { index += 1 }
+                let first = index
+                while index < count, newlineLength(at: index) == 0 { index += 1 }
+                let end = index
+                if index < count { index += newlineLength(at: index) }
+                if end == lo { continue }
+
+                var hi = first
+                while lo < hi, buf[lo] == space || buf[lo] == tab { lo += 1 }
+                while lo < hi, buf[hi - 1] == space || buf[hi - 1] == tab { hi -= 1 }
+                if lo < hi, buf[lo] >= 128 || buf[hi - 1] >= 128 {
+                    let scalars = string(lo, hi).unicodeScalars
+                    for ch in scalars.prefix(while: CharacterSet.whitespaces.contains) { lo += ch.utf8.count }
+                    for ch in scalars.reversed() {
+                        guard lo < hi, CharacterSet.whitespaces.contains(ch) else { break }
+                        hi -= ch.utf8.count
+                    }
+                }
+                if lo >= hi {
+                    owner = nil
+                    let header = buf[first..<end].split(separator: comma, omittingEmptySubsequences: false)
+                    for (i, label) in header.enumerated() where !label.isEmpty {
+                        switch String(decoding: label, as: UTF8.self) {
+                        case "interface": deviceColumn = i
+                        case "state": stateColumn = i
+                        case "bytes_in": downColumn = i
+                        case "bytes_out": upColumn = i
+                        default: break
+                        }
+                    }
+                    continue
+                }
+                guard let pair = arrow(lo, hi) else {
+                    owner = nil
+                    guard let dot = buf[lo..<hi].lastIndex(of: UInt8(ascii: ".")),
+                          let pid = Int(string(dot + 1, hi)), allowed?.contains(pid) ?? true else { continue }
+                    let app = string(lo, dot)
                     owner = (app, pid)
                     result.owners[pid] = app
+                    continue
                 }
-                continue
+                guard let (app, pid) = owner, let gap = buf[lo..<pair].firstIndex(of: space) else { continue }
+                // Column zero ends at the first comma. Split the remaining fields only for watched sockets.
+                var column = 0, pos = first
+                var interface = "", status = ""
+                var bytes = Bytes()
+                while pos < end {
+                    column += 1
+                    let start = pos + 1
+                    pos = buf[start..<end].firstIndex(of: comma) ?? end
+                    if column == deviceColumn { interface = string(start, pos) }
+                    if column == stateColumn { status = string(start, pos) }
+                    if column == downColumn { bytes.down = Int64(string(start, pos)) ?? 0 }
+                    if column == upColumn { bytes.up = Int64(string(start, pos)) ?? 0 }
+                }
+                result.connections.append(Connection(
+                    process: app, pid: pid, transport: string(lo, gap),
+                    local: string(gap + 1, pair), remote: string(pair + 3, hi),
+                    device: interface, state: status, bytes: bytes
+                ))
             }
-            guard let (app, pid) = owner, let gap = name.firstIndex(of: " "),
-                  let pair = name.range(of: "<->"), gap < pair.lowerBound else { continue }
-            func field(_ key: String) -> String {
-                guard let i = columns[key], i < fields.count else { return "" }
-                return String(fields[i])
-            }
-            result.connections.append(Connection(
-                process: app, pid: pid, transport: String(name[..<gap]),
-                local: String(name[name.index(after: gap)..<pair.lowerBound]),
-                remote: String(name[pair.upperBound...]), device: field("interface"),
-                state: field("state"),
-                bytes: Bytes(down: Int64(field("bytes_in")) ?? 0, up: Int64(field("bytes_out")) ?? 0)
-            ))
+            guard deviceColumn != nil, stateColumn != nil, downColumn != nil, upColumn != nil else { return nil }
+            return result
         }
-        guard ["bytes_in", "bytes_out", "state", "interface"].allSatisfy({ columns[$0] != nil })
-        else { return nil }
-        return result
     }
 }
 

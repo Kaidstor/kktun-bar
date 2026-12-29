@@ -32,8 +32,6 @@ private let group = WatchGroup(name: "Work", processes: ["claude"], auditChildre
         13: AuditProcess(name: ClaudeCode.resolve("2.1.353") { versions + "/2.1.353" }, parent: 1, started: 2),
         14: AuditProcess(name: ClaudeCode.resolve("2.1.352") { "/tmp/2.1.352" }, parent: 1, started: 1)
     ]
-    let owners = AuditScope.tree(entries, groups: [group])
-    let scope = AuditScope(owners: owners, names: entries.filter { owners[$0.key] != nil }.mapValues(\.name))
     let raw = """
     ,interface,state,bytes_in,bytes_out,
     2.1.352.11,,,44,45,
@@ -49,9 +47,10 @@ private let group = WatchGroup(name: "Work", processes: ["claude"], auditChildre
         var state = Snapshot()
         state.configure(WatchConfig(groups: [group], audit: auditing))
         #expect(Sampler.processes(state, http: 99, socks: 100).isEmpty)
-        let net = try #require(Sampler.nettopNetwork(raw, scope: scope, auditing: auditing, http: 99, socks: 100))
+        let scope = AuditScope.capture(groups: [group], running: entries, includingChildren: auditing)
+        let net = try #require(Sampler.nettopNetwork(raw, scope: scope, http: 99, socks: 100))
         #expect(net.connections.map(\.pid) == (auditing ? [11, 12, 13] : [11, 13]))
-        state.update(Sample(network: net, scope: scope))
+        state.update(Sample(network: net, scope: auditing ? scope : nil))
         #expect(state.providers.first?.count == 2)
         if auditing {
             let report = state.audit.report(history: true, problem: nil)

@@ -27,6 +27,7 @@ struct AuditOwner: Sendable {
 struct AuditScope: Sendable {
     var owners: [Int: [AuditOwner]] = [:]
     var names = [Int: String]()
+    var threads: [Int: T3Thread] = [:]
     var homeDevice: String?
     var hostnames: [String: String] = [:]
     var homeHosts: [String: String] = [:]
@@ -63,66 +64,81 @@ struct AuditScope: Sendable {
         return result
     }
 
-    func selectedNames(includingChildren: Bool) -> [Int: String] {
-        if includingChildren { return names }
-        return names.filter { pid, _ in owners[pid]?.contains(where: { $0.rootPID == pid }) == true }
-    }
-
-    static func runningProcesses(at date: Date, detectClaude: Bool) throws -> [Int: AuditProcess] {
+    static func runningProcesses(at date: Date, detectClaude: Bool, capacity: inout Int) throws -> [Int: AuditProcess] {
         var mib = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(geteuid())]
         let stride = MemoryLayout<kinfo_proc>.stride
-        var size = 0
-        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0 else { throw POSIXError(.EIO) }
-        var entries = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + 64)
-        let code = entries.withUnsafeMutableBytes { bytes in
-            size = bytes.count
-            return sysctl(&mib, 4, bytes.baseAddress, &size, nil, 0)
+        func read(_ count: Int) -> [kinfo_proc]? {
+            var entries = [kinfo_proc](repeating: kinfo_proc(), count: count)
+            var size = count * stride
+            // On ENOMEM sysctl may have copied a partial process tree.
+            guard sysctl(&mib, 4, &entries, &size, nil, 0) == 0,
+                  size > 0, size <= count * stride, size % stride == 0 else { return nil }
+            entries.removeLast(count - size / stride)
+            return entries
         }
-        guard code == 0, size > 0, size % stride == 0 else { throw POSIXError(.EIO) }
-        var result = [Int: AuditProcess]()
+        let entries: [kinfo_proc]
+        if capacity > 0, let current = read(capacity), current.count < capacity {
+            entries = current
+        } else {
+            var size = 0
+            guard sysctl(&mib, 4, nil, &size, nil, 0) == 0,
+                  let current = read(size / stride + 64) else { throw POSIXError(.EIO) }
+            entries = current
+        }
+        capacity = entries.count + 64
+        var result = [Int: AuditProcess](minimumCapacity: entries.count)
         let cutoff = Int64(date.timeIntervalSince1970 * 1_000_000)
-        for i in 0..<(size / stride) {
-            var p = entries[i].kp_proc
+        for entry in entries {
+            var p = entry.kp_proc
             let start = Int64(p.p_starttime.tv_sec) * 1_000_000 + Int64(p.p_starttime.tv_usec)
             guard p.p_pid > 0, start <= cutoff else { continue }
             let command = withUnsafeBytes(of: &p.p_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
             let name = detectClaude ? ClaudeCode.resolve(command) { ProcessImage.executable(pid: p.p_pid) } : command
-            result[Int(p.p_pid)] = AuditProcess(name: name, parent: Int(entries[i].kp_eproc.e_ppid), started: start)
+            result[Int(p.p_pid)] = AuditProcess(name: name, parent: Int(entry.kp_eproc.e_ppid), started: start)
         }
         return result
     }
 
-    static func tunnel(for ip: String?) -> String? {
+    struct Interfaces {
+        var names = [UInt32: String]()
+        var homeDevice: String?
+    }
+
+    static func interfaces(for ip: String?) -> Interfaces? {
         guard let ip else { return nil }
         var address = in_addr(), list: UnsafeMutablePointer<ifaddrs>?
         guard inet_pton(AF_INET, ip, &address) == 1, getifaddrs(&list) == 0 else { return nil }
         defer { freeifaddrs(list) }
+        var result = Interfaces()
         var next = list
         while let entry = next?.pointee {
             next = entry.ifa_next
-            guard let sa = entry.ifa_addr, sa.pointee.sa_family == AF_INET,
+            guard let sa = entry.ifa_addr else { continue }
+            if sa.pointee.sa_family == AF_LINK {
+                let index = sa.withMemoryRebound(to: sockaddr_dl.self, capacity: 1) { $0.pointee.sdl_index }
+                result.names[UInt32(index)] = String(cString: entry.ifa_name)
+                continue
+            }
+            guard result.homeDevice == nil, sa.pointee.sa_family == AF_INET,
                   entry.ifa_flags & UInt32(IFF_UP) != 0 else { continue }
             let name = String(cString: entry.ifa_name)
             if name.hasPrefix("utun"), sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1, {
                 $0.pointee.sin_addr.s_addr == address.s_addr
-            }) { return name }
+            }) { result.homeDevice = name }
         }
-        return nil
+        return result
     }
 
-    static func capture(groups: [WatchGroup], running: [Int: AuditProcess]) -> Self {
-        let owners = tree(running, groups: groups)
+    static func capture(groups: [WatchGroup], running: [Int: AuditProcess], includingChildren: Bool = true) -> Self {
         var names = [Int: String]()
+        if !includingChildren {
+            let wanted = Set(groups.lazy.filter(\.enabled).flatMap(\.processes))
+            for (pid, process) in running where wanted.contains(process.name) { names[pid] = process.name }
+            return Self(names: names)
+        }
+        let owners = tree(running, groups: groups)
         for pid in owners.keys { names[pid] = running[pid]?.name }
         return Self(owners: owners, names: names)
-    }
-
-    static func capture(groups: [WatchGroup], at date: Date) -> Self {
-        do {
-            let detectClaude = groups.contains { $0.enabled && $0.processes.contains(ClaudeCode.name) }
-            let running = try runningProcesses(at: date, detectClaude: detectClaude)
-            return capture(groups: groups, running: running)
-        } catch { return Self(error: "Не удалось получить дерево процессов") }
     }
 
     static func localNames() -> [String: String] {

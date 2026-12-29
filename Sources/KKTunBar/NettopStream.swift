@@ -18,28 +18,34 @@ struct NettopFrames {
                          instant: TimeInterval = ProcessInfo.processInfo.systemUptime) throws -> NettopFrame? {
         guard bytes.count + chunk.count <= 2 * 1024 * 1024 else { throw Failure.invalid }
         bytes.append(chunk)
-        var frame: NettopFrame?
-        while let end = bytes[scan...].firstIndex(of: 10) {
-            var line = bytes[scan..<end]
-            // A socket row already ending in CRLF can reach us as CR CR LF through the terminal.
-            while line.last == 13 { line = line.dropLast() }
-            if line.first == 44 {
-                guard line.elementsEqual(",interface,state,bytes_in,bytes_out,".utf8) else { throw Failure.invalid }
-                if let start {
-                    guard frame == nil, (0.25...2.5).contains(date.timeIntervalSince(start.date)),
-                          (0.25...2.5).contains(instant - start.instant) else { throw Failure.stale }
-                    frame = NettopFrame(data: bytes.prefix(scan), date: start.date, instant: start.instant)
-                    bytes = Data(bytes[scan...])
-                    scan = end + 1 - scan
+        // Keep offsets relative to the same buffer until the scan finishes.
+        var boundary: Int?
+        let previous = start
+        try bytes.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+            guard let base = buffer.baseAddress else { return }
+            while let next = memchr(base + scan, 10, buffer.count - scan) {
+                let end = base.distance(to: next)
+                var line = buffer[scan..<end]
+                // A socket row already ending in CRLF can reach us as CR CR LF through the terminal.
+                while line.last == 13 { line = line.dropLast() }
+                if line.first == 44 {
+                    guard line.elementsEqual(",interface,state,bytes_in,bytes_out,".utf8) else { throw Failure.invalid }
+                    if let start {
+                        guard boundary == nil, (0.25...2.5).contains(date.timeIntervalSince(start.date)),
+                              (0.25...2.5).contains(instant - start.instant) else { throw Failure.stale }
+                        boundary = scan
+                    }
+                    start = (date, instant)
                 } else {
-                    scan = end + 1
+                    guard start != nil, line.last == 44 else { throw Failure.invalid }
                 }
-                start = (date, instant)
-            } else {
-                guard start != nil, line.last == 44 else { throw Failure.invalid }
                 scan = end + 1
             }
         }
+        guard let boundary, let previous else { return nil }
+        let frame = NettopFrame(data: bytes.prefix(boundary), date: previous.date, instant: previous.instant)
+        bytes = Data(bytes[boundary...])
+        scan -= boundary
         return frame
     }
 }

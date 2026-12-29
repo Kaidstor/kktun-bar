@@ -122,6 +122,19 @@ struct AuditDetails: View {
                         Spacer()
                         Text(row.lastSeen.formatted(date: .omitted, time: .standard)).foregroundStyle(.secondary)
                     }
+                    if let thread = row.thread, let url = thread.url {
+                        Button { NSWorkspace.shared.open(url) } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "bubble.left")
+                                Text(thread.title).lineLimit(1).truncationMode(.tail)
+                                Image(systemName: "arrow.up.right").font(.caption2.weight(.semibold))
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color.accentColor)
+                        .help("Открыть в T3 Code · " + thread.title)
+                    }
                     AuditAddress(row: row, name: $names[row.address]).id(row.address)
                     HStack {
                         Text([row.routeTitle, row.device].filter { !$0.isEmpty }.joined(separator: " · "))

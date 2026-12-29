@@ -86,3 +86,35 @@ private let first = header + "app.42,,,11,22,\r\ntcp4 127.0.0.1:5000<->127.0.0.1
     let found = try #require(IdleProbe.descriptors(pid: getpid()))
     #expect(Set(descriptors).isSubset(of: Set(found.map(\.proc_fd))))
 }
+
+@Test func nettopParseHandlesFilteredUTF8EdgeCases() throws {
+    let raw = [
+        " \t,bytes_out,extra,interface,bytes_in,state",
+        "skip.1,,,0,0",
+        "tcp4 127.0.0.1:4000<->192.0.2.1.42,en0,x,en0,99,Established",
+        "  \u{00A0}Привет App.v2.42\u{200B} ,0,0,0,0,0",
+        "tcp4<->malformed,0,x,en0,1,Established",
+        "  tcp4 127.0.0.1:5000<->192.0.2.1:443  ,22,x,utun3,11,Established",
+        "unknown",
+        "tcp4 127.0.0.1:5001<->192.0.2.2:443,44,x,en0,33,Established",
+        "tcp<proxy>.7,,,0,0",
+        "udp6 [::1]:5353<->[::1]:443,88,x,lo0,77,"
+    ].joined(separator: "\r\n") + "\r"
+
+    let filtered = try #require(Network.parse(raw, allowed: [7, 42]))
+    #expect(filtered.owners == [42: "Привет App.v2", 7: "tcp<proxy>"])
+    #expect(filtered.connections.map(\.id) == [
+        "42/tcp4/127.0.0.1:5000/192.0.2.1:443/utun3",
+        "7/udp6/[::1]:5353/[::1]:443/lo0"
+    ])
+    #expect(filtered.connections.map(\.bytes) == [Bytes(down: 11, up: 22), Bytes(down: 77, up: 88)])
+    #expect(filtered.connections.map(\.state) == ["Established", ""])
+
+    let emptyAllowed = try #require(Network.parse(raw, allowed: []))
+    #expect(emptyAllowed.owners.isEmpty && emptyAllowed.connections.isEmpty)
+    #expect(Network.parse(" ,interface,state,bytes_in\r\n", allowed: []) == nil)
+
+    let all = try #require(Network.parse(raw, allowed: nil))
+    #expect(all.owners == [1: "skip", 42: "Привет App.v2", 7: "tcp<proxy>"])
+    #expect(all.connections.count == 3)
+}

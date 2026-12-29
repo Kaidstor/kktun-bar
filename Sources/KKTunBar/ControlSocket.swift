@@ -93,7 +93,10 @@ final class ControlSocket {
         return try readLine(fd, limit: 512 * 1024, timeout: 20)
     }
 
-    private static func serve(_ fd: Int32, capacity: DispatchSemaphore, handler: @escaping Handler) {
+    typealias RegistrationHandler = @MainActor @Sendable (T3Registration) -> Void
+
+    private static func serve(_ fd: Int32, capacity: DispatchSemaphore, registration: RegistrationHandler?,
+                              handler: @escaping Handler) {
         @Sendable func finish(_ reply: ControlReply?) {
             if let reply { try? writeLine(reply, to: fd) }
             close(fd)
@@ -105,6 +108,12 @@ final class ControlSocket {
             guard let request = try? JSONDecoder().decode(ControlRequest.self, from: input) else {
                 throw BarError("Нужна строка JSON с version и args")
             }
+            if request.version == 1, request.args.first == "t3.attach", let registration {
+                let marker = T3Registration.read(peer: fd, args: request.args)
+                finish(nil)
+                if let marker { Task { @MainActor in registration(marker) } }
+                return
+            }
             let command = try request.command()
             Task { @MainActor in
                 let reply: ControlReply
@@ -114,7 +123,8 @@ final class ControlSocket {
         } catch { finish(.failure(error)) }
     }
 
-    init(directory: URL = ControlSocket.directory, handler: @escaping Handler) throws {
+    init(directory: URL = ControlSocket.directory, registration: RegistrationHandler? = nil,
+         handler: @escaping Handler) throws {
         var (fd, address) = try Self.endpoint(directory)
         let socketPath = directory.appendingPathComponent("control.sock").path
         let lock = open(directory.appendingPathComponent("control.lock").path,
@@ -151,7 +161,7 @@ final class ControlSocket {
             guard client >= 0 else { return }
             guard capacity.wait(timeout: .now()) == .success else { close(client); return }
             DispatchQueue.global(qos: .utility).async {
-                Self.serve(client, capacity: capacity, handler: handler)
+                Self.serve(client, capacity: capacity, registration: registration, handler: handler)
             }
         }
         source.setCancelHandler { [fd] in

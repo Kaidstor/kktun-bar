@@ -5,16 +5,43 @@ struct SocketDestination {
     let host: String
     let port: Int
 
+    private static func parse<R>(_ row: Connection, using build: (Slice<UnsafeBufferPointer<UInt8>>, Int) -> R) -> R? {
+        var remote = row.remote
+        let v6 = row.transport.hasSuffix("6")
+        return remote.withUTF8 { bytes -> R? in
+            // nettop writes fe80::1%en0.443, but bracketed IPv6 uses [::1]:443.
+            let bracketed = v6 && bytes.indices.dropLast().contains {
+                bytes[$0] == UInt8(ascii: "]") && bytes[$0 + 1] == UInt8(ascii: ":")
+            }
+            let separator = v6 && !bracketed ? UInt8(ascii: ".") : UInt8(ascii: ":")
+            guard let split = bytes.lastIndex(of: separator) else { return nil }
+
+            var digits = bytes[(split + 1)...]
+            if digits.first == UInt8(ascii: "+") { digits = digits.dropFirst() }
+            var port = 0
+            for byte in digits {
+                guard (48...57).contains(byte) else { return nil }
+                port = port * 10 + Int(byte - 48)
+                guard port <= 65535 else { return nil }
+            }
+            guard port > 0 else { return nil }
+
+            var host = bytes[..<split].prefix { $0 != UInt8(ascii: "%") }
+            func bracket(_ byte: UInt8) -> Bool { byte == UInt8(ascii: "[") || byte == UInt8(ascii: "]") }
+            while let first = host.first, bracket(first) { host = host.dropFirst() }
+            while let last = host.last, bracket(last) { host = host.dropLast() }
+            guard !host.isEmpty, host.count != 1 || host.first != UInt8(ascii: "*") else { return nil }
+            return build(host, port)
+        }
+    }
+
     init?(_ row: Connection) {
-        // nettop writes IPv6 as fe80::1%en0.443 and wildcard UDP peers as *.*.
-        let separator: Character = row.transport.hasSuffix("6") && !row.remote.contains("]:") ? "." : ":"
-        guard let split = row.remote.lastIndex(of: separator),
-              let number = Int(row.remote[row.remote.index(after: split)...]), (1...65535).contains(number)
-        else { return nil }
-        let address = row.remote[..<split].prefix { $0 != "%" }.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        guard !address.isEmpty && address != "*" else { return nil }
-        host = address
-        port = number
+        guard let pair = Self.parse(row, using: { (String(decoding: $0, as: UTF8.self), $1) }) else { return nil }
+        (host, port) = pair
+    }
+
+    static func port(of row: Connection) -> Int? {
+        parse(row) { _, port in port }
     }
 
     private static func ipv4(_ ip: [UInt8]) -> Bool {
