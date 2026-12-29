@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleName</key><string>KKTun Bar</string>
+    <key>CFBundleDisplayName</key><string>KKTun Bar</string>
+    <key>CFBundleIdentifier</key><string>ru.kaidstor.kktun-bar</string>
+    <key>CFBundleExecutable</key><string>KKTunBar</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>FilterService</key><string>$(TeamIdentifierPrefix)ru.kaidstor.kktun-bar.filter.v$(CURRENT_PROJECT_VERSION)</string>
+    <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+    <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>NSSystemExtensionUsageDescription</key><string>Для наблюдения за новыми соединениями и блокировки по вашим правилам нужен сетевой фильтр. Данные остаются на Mac.</string>
+    <key>CFBundleDevelopmentRegion</key><string>ru</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+    <key>NSHumanReadableCopyright</key><string>© 2026 LLC NIT</string>
+    <key>ITSAppUsesNonExemptEncryption</key><false/>
+    <key>NSHighResolutionCapable</key><true/>
+</dict></plist>

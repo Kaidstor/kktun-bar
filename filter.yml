@@ -1,0 +1,58 @@
+name: KKTunProtection
+options:
+  deploymentTarget:
+    macOS: '14.0'
+settings:
+  base:
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: Apple Development
+    ENABLE_HARDENED_RUNTIME: YES
+    SWIFT_VERSION: '6.0'
+    OTHER_LDFLAGS: $(inherited) -lbsm
+    SWIFT_STRICT_CONCURRENCY: complete
+    SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
+    GENERATE_INFOPLIST_FILE: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    MARKETING_VERSION: '1.6.6'
+    CURRENT_PROJECT_VERSION: '28'
+targets:
+  KKTunBar:
+    type: application
+    productName: KKTun Bar
+    platform: macOS
+    sources:
+      - Sources/KKTunBar
+      - path: .build/AppIcon.icns
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: KKTun Bar
+        EXECUTABLE_NAME: KKTunBar
+        PRODUCT_BUNDLE_IDENTIFIER: ru.kaidstor.kktun-bar
+        INFOPLIST_FILE: ../../Packaging/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ../../Packaging/Bar.entitlements
+    dependencies:
+      - target: KKTunFilter
+        embed: true
+  KKTunFilter:
+    type: system-extension
+    deploymentTarget: '15.0'
+    productName: ru.kaidstor.kktun-bar.filter
+    platform: macOS
+    sources:
+      - path: Packaging/Filter
+        excludes: [Info.plist, Filter.entitlements]
+      - Sources/KKTunBar/Protection
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ru.kaidstor.kktun-bar.filter
+        PRODUCT_NAME: ru.kaidstor.kktun-bar.filter
+        PRODUCT_MODULE_NAME: KKTunFilter
+        INFOPLIST_FILE: ../../Packaging/Filter/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ../../Packaging/Filter/Filter.entitlements
+        SKIP_INSTALL: YES
+schemes:
+  KKTunBar:
+    build:
+      targets:
+        KKTunBar: all

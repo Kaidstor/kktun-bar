@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleName</key><string>KKTun Bar Filter</string>
+    <key>CFBundleDisplayName</key><string>KKTun Bar Filter</string>
+    <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+    <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>CFBundlePackageType</key><string>SYSX</string>
+    <key>LSMinimumSystemVersion</key><string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+    <key>NSSystemExtensionUsageDescription</key>
+    <string>Фильтр ограничивает исходящие соединения выбранных программ по правилам KKTun Bar.</string>
+    <key>NetworkExtension</key><dict>
+        <key>NEMachServiceName</key><string>$(TeamIdentifierPrefix)ru.kaidstor.kktun-bar.filter.v$(CURRENT_PROJECT_VERSION)</string>
+        <key>NEProviderClasses</key><dict>
+            <key>com.apple.networkextension.filter-data</key><string>$(PRODUCT_MODULE_NAME).FilterProvider</string>
+        </dict>
+    </dict>
+</dict></plist>
