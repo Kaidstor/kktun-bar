@@ -16,8 +16,22 @@ struct AuditTotal: Codable {
     }
 }
 
+struct AuditPolicy {
+    let group: WatchGroup
+    let rules: [AuditRule]
+    let domains: Set<String>
+    let needsIP: Bool
+
+    init(_ group: WatchGroup) {
+        self.group = group
+        rules = group.rules
+        domains = Set(group.auditDomains)
+        needsIP = group.ignoreIPs != nil || !domains.isEmpty || rules.contains { $0.ip != nil }
+    }
+}
+
 struct AuditFlow: Identifiable, Codable {
-    enum Reason: String, Codable { case direct, mixed, unexpectedRoute }
+    enum Reason: String, Codable, CaseIterable { case direct, mixed, unexpectedRoute }
 
     let id: Int
     let group: String
@@ -55,21 +69,23 @@ struct AuditFlow: Identifiable, Codable {
         }
     }
 
-    mutating func apply(_ group: WatchGroup, childNames: [String], dns: [String: Set<String>],
+    mutating func apply(_ policy: AuditPolicy, childNames: [String], dns: [String: Set<String>],
                         matches: inout [String: Bool]) {
         ignoredBy = nil
         alert = false
         guard let reason else { return }
-        let domains = group.ignoreDomains ?? []
-        if group.ignoreIPs != nil || !domains.isEmpty, let ip = AuditDestination.ip(address) {
+        let group = policy.group
+        let domains = policy.domains
+        let canonicalIP = policy.needsIP ? AuditDestination.ip(address) : nil
+        let canonicalName = domains.isEmpty ? nil : hostname.flatMap(AuditDestination.domain)
+        if let ip = canonicalIP {
             if group.ignoreIPs?.contains(ip) == true { ignoredBy = "ip:" + ip }
-            if let hostname {
-                if ignoredBy == nil, let name = AuditDestination.domain(hostname), domains.contains(name) {
+            if hostname != nil {
+                if ignoredBy == nil, let name = canonicalName, group.ignoreDomains?.contains(name) == true {
                     ignoredBy = "domain:" + name
                 }
             } else {
                 // A later DNS rotation must not change which closed connections were exceptions.
-                if !matches.isEmpty { matches = matches.filter { domains.contains($0.key) } }
                 for name in domains where active || matches[name] == nil {
                     if let addresses = dns[name], !addresses.isEmpty {
                         matches[name] = addresses.contains(ip)
@@ -77,7 +93,7 @@ struct AuditFlow: Identifiable, Codable {
                         matches[name] = nil
                     }
                 }
-                if ignoredBy == nil, let name = domains.first(where: { matches[$0] == true }) {
+                if ignoredBy == nil, let name = group.ignoreDomains?.first(where: { matches[$0] == true }) {
                     ignoredBy = "dns:" + name
                 }
             }
@@ -97,10 +113,10 @@ struct AuditFlow: Identifiable, Codable {
             if reason == .mixed && group.auditMixed == .allow { ignoredBy = "mixed" }
             if reason == .direct && group.auditDirect == .allow { ignoredBy = "direct" }
         }
-        if ignoredBy == nil, reason == .mixed, route == .kkproxy, port == 443,
-           root == "codex", pid != rootPID, process == "Google Chrome Helper (Aperitif)",
-           group.auditChromeHelper != .warn {
-            ignoredBy = "chrome-helper"
+        if ignoredBy == nil, let index = policy.rules.firstIndex(where: {
+            $0.matches(self, canonicalIP: canonicalIP, hostname: canonicalName, dnsMatches: matches)
+        }) {
+            ignoredBy = "rule:\(index + 1)"
         }
         alert = ignoredBy == nil
     }
@@ -112,9 +128,9 @@ struct AuditFlow: Identifiable, Codable {
             case "direct-only": return "Для дочерних учитывается только прямой выход"
             case "mixed": return "Мост и VPN разрешены вместе"
             case "direct": return "Прямой выход разрешён"
-            case "chrome-helper": return "Исключение · Chrome Helper через KkProxy на 443"
             default:
                 let value = ignoredValue
+                if ignoredBy.hasPrefix("rule:") { return "Составное исключение №" + value }
                 if ignoredBy.hasPrefix("dns:") { return "Исключение по IP из DNS · " + value }
                 if ignoredBy.hasPrefix("ip:") { return "Исключение по IP · " + value }
                 if ignoredBy.hasPrefix("domain:") { return "Исключение по домену · " + value }
@@ -130,6 +146,11 @@ struct AuditFlow: Identifiable, Codable {
     }
 
     private var ignoredValue: String { String((ignoredBy ?? "").drop { $0 != ":" }.dropFirst()) }
+
+    var ruleIndex: Int? {
+        guard ignoredBy?.hasPrefix("rule:") == true, let number = Int(ignoredValue), number > 0 else { return nil }
+        return number - 1
+    }
 
     var destinationException: String? {
         guard let ignoredBy, ["ip:", "domain:", "dns:"].contains(where: ignoredBy.hasPrefix) else { return nil }
@@ -238,11 +259,12 @@ struct ProxyAudit: Sendable {
                 Set(old.processes) == Set(group.processes)
             }
         }.map(\.name))
-        let byName = Dictionary(uniqueKeysWithValues: next.filter { keep.contains($0.name) }.map { ($0.name, $0) })
+        let byName = Dictionary(uniqueKeysWithValues: next.filter { keep.contains($0.name) }.map { ($0.name, AuditPolicy($0)) })
         func reapply(_ prior: Prior) -> Prior? {
-            guard let group = byName[prior.flow.group] else { return nil }
+            guard let policy = byName[prior.flow.group] else { return nil }
             var updated = prior
-            updated.flow.apply(group, childNames: prior.childNames, dns: dns, matches: &updated.matches)
+            if !prior.matches.isEmpty { updated.matches = prior.matches.filter { policy.domains.contains($0.key) } }
+            updated.flow.apply(policy, childNames: prior.childNames, dns: dns, matches: &updated.matches)
             return updated
         }
         active = active.compactMapValues(reapply)
@@ -283,7 +305,7 @@ struct ProxyAudit: Sendable {
                 if owner.rootPID != pid { children[owner.group, default: 0] += 1 }
             }
         }
-        let byName = Dictionary(uniqueKeysWithValues: groups.map { ($0.name, $0) })
+        let byName = Dictionary(uniqueKeysWithValues: groups.map { ($0.name, AuditPolicy($0)) })
         let finished = contiguous ? sample.network.finished : []
         let batches = [finished, sample.network.connections]
         // A helper's VPN socket can precede its parent's connection to the bridge.
@@ -310,7 +332,7 @@ struct ProxyAudit: Sendable {
                 let route = destination.route(row, scope: scope, vpn: sample.vpn, http: http, socks: socks)
                 let vpnName = route == .otherTunnel ? sample.tunnelNames[row.device] : nil
                 for owner in owners {
-                    guard let group = byName[owner.group] else { continue }
+                    guard let policy = byName[owner.group] else { continue }
                     let socket = Socket(pid: row.pid, root: owner.rootPID, started: owner.started,
                                         local: row.local, remote: row.remote,
                                         transport: row.transport, group: owner.group)
@@ -322,11 +344,11 @@ struct ProxyAudit: Sendable {
                         prior.childNames = owner.childNames
                         prior.flow.lastSeen = sample.date
                         if prior.flow.thread == nil && owner.rootPID != row.pid { prior.flow.thread = scope.threads[row.pid] }
-                        let usedBridge = group.expected == .any && (route == .kkproxy || vpnName != nil) &&
+                        let usedBridge = policy.group.expected == .any && (route == .kkproxy || vpnName != nil) &&
                             !bridgedRoots.isEmpty && bridgedRoots.contains(owner.identity)
                         prior.flow.classify(usedBridge: usedBridge)
                         prior.flow.bytes = prior.flow.bytes + delta
-                        prior.flow.apply(group, childNames: prior.childNames, dns: dns, matches: &prior.matches)
+                        prior.flow.apply(policy, childNames: prior.childNames, dns: dns, matches: &prior.matches)
                     }
 
                     let delta: Bytes
@@ -351,7 +373,7 @@ struct ProxyAudit: Sendable {
                         let flow = AuditFlow(id: serial, group: owner.group, root: owner.root, rootPID: owner.rootPID,
                                              process: process, pid: row.pid, transport: row.transport,
                                              address: destination.host, port: destination.port, device: row.device,
-                                             route: route, vpnName: vpnName, expected: group.expected, hostname: hostname,
+                                             route: route, vpnName: vpnName, expected: policy.group.expected, hostname: hostname,
                                              nameSource: hostname == nil ? nil : (overlay == nil ? "hosts" : "homeKai"),
                                              firstSeen: sample.date, lastSeen: sample.date)
                         var prior = Prior(counters: row.bytes, flow: flow, childNames: owner.childNames)

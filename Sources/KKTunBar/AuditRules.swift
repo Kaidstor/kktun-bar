@@ -7,7 +7,8 @@ struct AuditRules: View {
     let close: () -> Void
     @State private var direct: Bool
     @State private var mixed: Bool
-    @State private var excludeChromeHelper: Bool
+    @State private var rules: [AuditRule]
+    @State private var editingRule: Int?
     @State private var children: ChildAlerts
     @State private var exceptions: String
     @State private var ips: [String]
@@ -23,7 +24,7 @@ struct AuditRules: View {
         self.close = close
         _direct = State(initialValue: group.auditDirect != .allow)
         _mixed = State(initialValue: group.auditMixed != .allow)
-        _excludeChromeHelper = State(initialValue: group.auditChromeHelper != .warn)
+        _rules = State(initialValue: group.rules)
         _children = State(initialValue: group.auditChildren ?? .all)
         _exceptions = State(initialValue: group.ignoreChildProcesses?.joined(separator: ", ") ?? "")
         _ips = State(initialValue: group.ignoreIPs ?? [])
@@ -35,7 +36,7 @@ struct AuditRules: View {
         do {
             try save(WatchChange(action: .edit, name: group.name, auditChildren: children,
                                  auditMixed: mixed ? .warn : .allow, auditDirect: direct ? .warn : .allow,
-                                 auditChromeHelper: group.supportsChromeException ? (excludeChromeHelper ? .allow : .warn) : nil,
+                                 ignoreRules: rules == group.rules ? nil : rules,
                                  ignoreChildProcesses: names, ignoreIPs: ips, ignoreDomains: domains))
             close()
         } catch {
@@ -48,6 +49,10 @@ struct AuditRules: View {
             ProtectionView(model: model, group: group.name) { protection = false }
         } else if showingDestinations {
             destinations
+        } else if let editingRule {
+            AuditRuleEditor(group: group, rules: rules, index: editingRule < rules.count ? editingRule : nil,
+                            save: { rules = $0; error = nil; self.editingRule = nil },
+                            close: { self.editingRule = nil })
         } else {
             warnings
         }
@@ -123,17 +128,49 @@ struct AuditRules: View {
                     }
                 }
                 .labelsHidden().pickerStyle(.radioGroup)
-                if group.supportsChromeException {
-                    Toggle("Исключить Chrome Helper через KkProxy", isOn: $excludeChromeHelper)
-                        .disabled(!mixed || children != .all)
-                        .padding(.top, 4)
-                    Text("Только Google Chrome Helper (Aperitif) из codex на порту 443. Прямой выход проверяется по правилам группы.")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
                 TextField("Исключения, например ssh, git", text: $exceptions)
                     .accessibilityLabel("Исключения").disabled(children == .none)
                 Text("Имена через запятую. Указанные команды и их потомки останутся во вкладке «Все» без предупреждений.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Составные исключения").font(.headline)
+                    Spacer()
+                    Button { editingRule = rules.count } label: {
+                        Label("Добавить", systemImage: "plus.circle")
+                    }
+                    .buttonStyle(.link)
+                }
+                if rules.isEmpty {
+                    Text("Можно задать процесс, маршрут, порт и адрес в одном правиле.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 4) {
+                            ForEach(Array(rules.enumerated()), id: \.offset) { i, rule in
+                                Button { editingRule = i } label: {
+                                    HStack(spacing: 8) {
+                                        Text("\(i + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                            .frame(width: 20, height: 20).background(.quaternary, in: Circle())
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(rule.title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                                            Text(rule.details).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        }
+                                        Spacer(minLength: 0)
+                                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    .padding(.horizontal, 10).frame(height: 50)
+                                    .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain).help(rule.expression)
+                            }
+                        }
+                    }
+                    .frame(height: rules.count == 1 ? 50 : 104)
+                }
             }
             Divider()
             Button { showingDestinations = true } label: {

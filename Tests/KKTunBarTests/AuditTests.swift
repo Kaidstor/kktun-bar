@@ -297,6 +297,35 @@ private func monitored() -> Snapshot {
     #expect(s.auditStatus.alerts == 3)
 }
 
+@Test func compoundRulesMatchAllFieldsWithinOneRuleAndPreserveClosedDNS() throws {
+    let original = WatchConfig(groups: [group], audit: true)
+    let args = ["watch", "edit", group.name,
+                "--add-rule", "root=editor,process=helper,route=direct,port=443,domain=api.example.org",
+                "--add-rule", "process=node,ip=::ffff:1.1.1.1,port=22"]
+    guard case .change(let change) = try BarCommand.parse(args) else { throw BarError("Expected watch edit") }
+    let config = try original.changing(change)
+    var s = monitored()
+    let live = row("8.8.8.8:443", "en0")
+    let ssh = row("1.1.1.1:22", "en0", pid: 12)
+    var first = sample([live, ssh, row("8.8.8.8:22", "en0"), row("8.8.8.8:443", "en0", pid: 12),
+                        row("8.8.4.4:443", "en0"), row("1.1.1.1:22", "en0"), row("9.9.9.9:443", "en0")])
+    first.scope?.hostnames = ["9.9.9.9": "other.example.org"]
+    s.update(first)
+    s.configure(config)
+    #expect(s.auditStatus.alerts == 6)
+    s.audit.updateDNS(["api.example.org": ["8.8.8.8", "9.9.9.9"]], groups: config.groups)
+    let report = s.audit.report(history: true, problem: nil)
+    let muted = try #require(report.history?.filter { !$0.alert })
+    #expect(report.alerts == 5 && muted.count == 2)
+    #expect(muted.contains { $0.pid == 13 && $0.port == 443 && $0.ignoredBy == "rule:1" })
+    #expect(muted.contains { $0.pid == 12 && $0.port == 22 && $0.ignoredBy == "rule:2" })
+    s.update(sample([], 2))
+    s.audit.updateDNS(["api.example.org": ["8.8.4.4"]], groups: config.groups)
+    #expect(s.auditStatus.alerts == 5)
+    s.configure(original)
+    #expect(s.auditStatus.alerts == 7)
+}
+
 @Test func childRulesReclassifyLiveAndClosedFlowsWithoutLosingCounters() throws {
     var s = monitored()
     let proxy = row("127.0.0.1:10820", "lo0", pid: 11)

@@ -16,7 +16,7 @@
 repo="$(mktemp -d)" &&
 git clone --no-checkout https://github.com/Kaidstor/kktun-bar.git "$repo" &&
 cd "$repo" &&
-git checkout --detach refs/tags/v1.7.4 &&
+git checkout --detach refs/tags/v1.8.0 &&
 ./install.sh
 ```
 

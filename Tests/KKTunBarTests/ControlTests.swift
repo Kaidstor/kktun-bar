@@ -96,23 +96,40 @@ private func changed(_ args: [String], in config: WatchConfig = WatchConfig()) t
     let flow = try #require(s.audit.report(history: true, problem: nil).history?.first {
         $0.pid == 11 && $0.route == .kkproxy && $0.port == 443
     })
-    #expect(!flow.alert && flow.reason == .mixed && flow.ignoredBy == "chrome-helper")
+    #expect(!flow.alert && flow.reason == .mixed && flow.ignoredBy == "rule:1")
     #expect(s.auditStatus.alerts == 3)
 
     s.update(Sample(network: Network(), date: sample.date.addingTimeInterval(1), instant: 3, scope: scope))
-    try store.save(changed(["edit", "Codex", "--audit-chrome-helper", "warn"], in: store.current))
+    let rule = "root=codex,process=\(helper),route=kkproxy,port=443,reason=mixed"
+    try store.save(changed(["edit", "Codex", "--remove-rule", rule], in: store.current))
     var reopened = WatchStore(directory: directory)
     try reopened.reload()
     s.configure(reopened.current)
     let restored = try #require(s.audit.report(history: true, problem: nil).history?.first { $0.id == flow.id })
     #expect(restored.alert && !restored.active && restored.thread == thread && restored.bytes.down == 42)
     #expect(s.auditStatus.alerts == 4)
-    let defaults = try changed(["edit", "Codex", "--audit-chrome-helper", "allow"], in: reopened.current)
+    let defaults = try changed(["edit", "Codex", "--add-rule", rule], in: reopened.current)
+    #expect(defaults.groups == [.codex])
     s.configure(defaults)
     #expect(s.auditStatus.alerts == 3)
     s.configure(try changed(["edit", "Codex", "--expect", "bridge"], in: defaults))
     s.update(sample)
     #expect(s.auditStatus.alerts == 4)
+}
+
+@Test func disabledLegacyPresetStaysRemovedWhenOtherRulesChange() throws {
+    let legacy = WatchGroup(name: "Work", processes: ["codex"], auditChromeHelper: .warn)
+    let config = try WatchConfig(groups: [legacy]).validated()
+    let rule = "process=curl,domain=Example.org.,port=443"
+    let added = try changed(["edit", "Work", "--add-rule", rule], in: config)
+    let enabled = try changed(["edit", "Work", "--audit-chrome-helper", "allow"], in: added)
+    #expect(enabled != added)
+    #expect(try changed(["edit", "Work", "--audit-chrome-helper", "warn"], in: enabled) == added)
+    #expect(try changed(["edit", "Work", "--remove-rule", "port=443,domain=example.org,process=curl"], in: added) == config)
+    for bad in ["", "process=curl,prot=443", "process=curl,port=", "port=22,port=443", "process=curl,port=0",
+                "ip=1.1.1.1,domain=example.org", "port=443,domain=example.org,process=curl"] {
+        #expect(throws: BarError.self) { try changed(["edit", "Work", "--add-rule", bad], in: added) }
+    }
 }
 
 private func watchSample(_ rows: String, at time: Double = 2) throws -> Sample {

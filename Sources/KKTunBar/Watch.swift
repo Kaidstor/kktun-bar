@@ -44,11 +44,31 @@ struct WatchGroup: Codable, Equatable, Sendable {
     var auditMixed: AuditAction?
     var auditDirect: AuditAction?
     var auditChromeHelper: AuditAction?
+    var ignoreRules: [AuditRule]?
     var ignoreChildProcesses: [String]?
     var ignoreIPs: [String]?
     var ignoreDomains: [String]?
 
-    var supportsChromeException: Bool { expected == .any && processes.contains("codex") }
+    fileprivate static func validName(_ value: String) -> Bool {
+        (1...128).contains(value.utf8.count) && !value.hasPrefix("-") &&
+        value.trimmingCharacters(in: .whitespacesAndNewlines) == value &&
+        value.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
+    }
+
+    static func validProcess(_ value: String) -> Bool {
+        validName(value) && !value.contains("/") && !value.contains(",") && !value.allSatisfy(\.isNumber)
+    }
+
+    var rules: [AuditRule] {
+        if let ignoreRules { return ignoreRules }
+        return processes.contains("codex") && auditChromeHelper != .warn ? [.chromeHelper] : []
+    }
+
+    var auditDomains: [String] {
+        let names = ignoreDomains ?? []
+        guard let ignoreRules, ignoreRules.contains(where: { $0.domain != nil }) else { return names }
+        return names + ignoreRules.compactMap(\.domain)
+    }
 
     var ruleSummary: String {
         var rules = [String]()
@@ -57,9 +77,7 @@ struct WatchGroup: Codable, Equatable, Sendable {
         }
         if expected == .any && auditMixed == .allow { rules.append("Можно совмещать мост и VPN") }
         if expected == .any && auditDirect == .allow { rules.append("Разрешён прямой выход") }
-        if supportsChromeException && auditChromeHelper != .warn && auditMixed != .allow && (auditChildren ?? .all) == .all {
-            rules.append("Без тревоги · Chrome Helper через KkProxy на 443")
-        }
+        if !self.rules.isEmpty { rules.append("Составные исключения · \(self.rules.count)") }
         if let list = ignoreChildProcesses, !list.isEmpty {
             rules.append("Исключения · " + list.joined(separator: ", "))
         }
@@ -69,7 +87,7 @@ struct WatchGroup: Codable, Equatable, Sendable {
     }
 
     static let gemini = Self(name: "Gemini", processes: ["agy", "Antigravity"])
-    static let codex = Self(name: "Codex", processes: ["codex", "ChatGPT"], auditChromeHelper: .allow)
+    static let codex = Self(name: "Codex", processes: ["codex", "ChatGPT"], ignoreRules: [.chromeHelper])
 
     var label: String {
         if name == Self.gemini.name && processes == Self.gemini.processes { return "Gemini · Antigravity" }
@@ -97,29 +115,27 @@ struct WatchConfig: Codable, Equatable, Sendable {
     func validated() throws -> Self {
         guard version == 1, groups.count <= 16 else { throw BarError("Нужна версия 1 и не более 16 групп") }
         var names = Set<String>()
-        func valid(_ value: String) -> Bool {
-            !value.isEmpty && value.utf8.count <= 128 && !value.hasPrefix("-") &&
-            value.trimmingCharacters(in: .whitespacesAndNewlines) == value &&
-            value.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
-        }
-        func validProcess(_ value: String) -> Bool {
-            valid(value) && !value.contains("/") && !value.contains(",") && !value.allSatisfy(\.isNumber)
-        }
         var normalized = self
         var domains = Set<String>()
         for (index, group) in groups.enumerated() {
-            guard valid(group.name), names.insert(group.name.lowercased()).inserted else {
+            guard WatchGroup.validName(group.name), names.insert(group.name.lowercased()).inserted else {
                 throw BarError("Укажите уникальное непустое имя группы до 128 байт")
             }
             guard (1...18).contains(group.processes.count), Set(group.processes).count == group.processes.count,
-                  group.processes.allSatisfy(validProcess) else {
+                  group.processes.allSatisfy(WatchGroup.validProcess) else {
                 throw BarError("Нужно от 1 до 18 имён процессов без повторов, путей, запятых или PID")
             }
-            if group.processes.contains("codex") && group.auditChromeHelper == nil {
-                normalized.groups[index].auditChromeHelper = .allow
+            if group.ignoreRules != nil || group.processes.contains("codex") || group.auditChromeHelper != nil {
+                let rules = try group.rules.map { try $0.validated() }
+                guard rules.count <= 32, Set(rules).count == rules.count else {
+                    throw BarError("В группе можно задать до 32 разных составных исключений.")
+                }
+                normalized.groups[index].ignoreRules = rules
+                normalized.groups[index].auditChromeHelper = nil
+                domains.formUnion(rules.compactMap(\.domain))
             }
             if let ignored = group.ignoreChildProcesses {
-                guard ignored.count <= 32, Set(ignored).count == ignored.count, ignored.allSatisfy(validProcess),
+                guard ignored.count <= 32, Set(ignored).count == ignored.count, ignored.allSatisfy(WatchGroup.validProcess),
                       Set(ignored).isDisjoint(with: group.processes) else {
                     throw BarError("Укажите до 32 разных имён дочерних процессов без путей, PID и основных процессов группы")
                 }
@@ -134,11 +150,12 @@ struct WatchConfig: Codable, Equatable, Sendable {
             if let raw = group.ignoreDomains {
                 let values = raw.compactMap(AuditDestination.domain)
                 domains.formUnion(values)
-                guard Set(values).count == raw.count, domains.count <= 64 else {
+                guard Set(values).count == raw.count else {
                     throw BarError("Укажите разные домены без *, портов и путей. Всего до 64 доменов.")
                 }
                 normalized.groups[index].ignoreDomains = values
             }
+            guard domains.count <= 64 else { throw BarError("Всего в исключениях может быть до 64 разных доменов.") }
             guard (1...32).contains(group.ports.count), Set(group.ports).count == group.ports.count,
                   group.ports.allSatisfy({ (1...65535).contains($0) }) else {
                 throw BarError("Укажите от 1 до 32 разных портов в диапазоне 1…65535")
@@ -174,11 +191,24 @@ struct WatchConfig: Codable, Equatable, Sendable {
             if let mode = change.auditChildren { next.groups[i].auditChildren = mode == .all ? nil : mode }
             if let mixed = change.auditMixed { next.groups[i].auditMixed = mixed == .warn ? nil : mixed }
             if let direct = change.auditDirect { next.groups[i].auditDirect = direct == .warn ? nil : direct }
-            if let chrome = change.auditChromeHelper {
-                guard next.groups[i].processes.contains("codex") else {
-                    throw BarError("Для правила Chrome Helper в группе нужен процесс codex")
+            if let replacement = change.ignoreRules { next.groups[i].ignoreRules = replacement }
+            if !change.removeRules.isEmpty || !change.addRules.isEmpty || change.auditChromeHelper != nil {
+                var rules = next.groups[i].rules
+                for rule in change.removeRules {
+                    guard let index = rules.firstIndex(of: rule) else {
+                        throw BarError("Исключение не найдено. Проверьте watch list.")
+                    }
+                    rules.remove(at: index)
                 }
-                next.groups[i].auditChromeHelper = chrome
+                rules += change.addRules
+                if let chrome = change.auditChromeHelper {
+                    guard next.groups[i].processes.contains("codex") else {
+                        throw BarError("Для правила Chrome Helper в группе нужен процесс codex")
+                    }
+                    if chrome == .warn { rules.removeAll { $0 == .chromeHelper } }
+                    else if !rules.contains(.chromeHelper) { rules.append(.chromeHelper) }
+                }
+                next.groups[i].ignoreRules = rules
             }
             if let list = change.ignoreChildProcesses { next.groups[i].ignoreChildProcesses = list.isEmpty ? nil : list }
             if let list = change.ignoreIPs { next.groups[i].ignoreIPs = list.isEmpty ? nil : list }

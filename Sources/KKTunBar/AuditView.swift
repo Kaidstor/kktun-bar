@@ -152,11 +152,11 @@ struct AuditDetails: View {
                             .foregroundStyle(.secondary).lineLimit(1)
                         Spacer()
                         if row.reason != nil, let group = model.snapshot.enabled.first(where: { $0.id == row.group })?.group {
-                            Button(row.destinationException == nil ? "Исключить…" : "Вернуть…") {
+                            Button(row.ruleIndex != nil ? "Правило…" : row.destinationException == nil ? "Исключить…" : "Вернуть…") {
                                 destination = (row, group, names[row.address])
                             }
                             .buttonStyle(.link)
-                            .help("Изменить предупреждения для IP или домена в группе «\(row.group)»")
+                            .help("Настроить исключение в группе «\(row.group)»")
                         }
                     }
                     .font(.caption)

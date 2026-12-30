@@ -12,6 +12,9 @@ struct WatchChange: Sendable {
     var auditMixed: AuditAction?
     var auditDirect: AuditAction?
     var auditChromeHelper: AuditAction?
+    var ignoreRules: [AuditRule]?
+    var addRules = [AuditRule]()
+    var removeRules = [AuditRule]()
     var ignoreChildProcesses: [String]?
     var ignoreIPs: [String]?
     var ignoreDomains: [String]?
@@ -39,13 +42,20 @@ enum BarCommand: Sendable {
       --audit-children all|direct-only|none   Все отклонения, только прямые или без тревог
       --audit-direct warn|allow               Прямой выход при ожидании any
       --audit-mixed warn|allow                Мост и VPN при ожидании any
-      --audit-chrome-helper warn|allow        codex → Chrome Helper (Aperitif) через KkProxy на 443 при any
+      --add-rule УСЛОВИЯ                      Добавить исключение, все условия должны совпасть
+      --remove-rule УСЛОВИЯ                   Удалить ровно одно такое правило из watch list
+    Например, watch edit Gemini --add-rule 'process=curl,port=443,domain=api.example.org'
+    Условия через запятую: root, process, route (direct|bridge|kkproxy|otherTunnel),
+    port, ip или domain, reason (direct|mixed|unexpectedRoute). Имя процесса точное.
+    Для замены передайте --remove-rule и --add-rule в одной команде.
+    По умолчанию у codex есть правило для Chrome Helper через KkProxy на 443.
+      --audit-chrome-helper warn|allow        Снять или вернуть исходное правило (совместимость с 1.7.4)
       --ignore-child ИМЯ                      Исключить команду и её потомков из предупреждений
       --ignore-ip IP                          Исключить один IPv4 или IPv6 на всех портах
       --ignore-domain ДОМЕН                   Точное имя, для соединений без имени сверять IP по DNS
     На общем IP исключение по DNS может скрыть предупреждения о других сайтах.
-    По умолчанию дочерние процессы all, прямой и смешанный выход warn, Chrome Helper allow.
-    Списки исключений изначально пусты. Повторяйте параметр для замены списка.
+    По умолчанию дочерние процессы all, прямой и смешанный выход warn.
+    Списки --ignore-child, --ignore-ip, --ignore-domain пусты. Повторяйте параметр для замены списка.
     Значение - очищает соответствующий список. История и блокировка не меняются.
     kktun-bar audit enable|disable     Контроль всех портов и дочерних процессов
     kktun-bar audit status|show        Сводка или открытие панели маршрутов
@@ -116,6 +126,8 @@ enum BarCommand: Sendable {
             case "--audit-chrome-helper" where change.auditChromeHelper == nil:
                 guard let action = AuditAction(rawValue: value) else { throw BarError("Нужно warn или allow") }
                 change.auditChromeHelper = action
+            case "--add-rule": change.addRules.append(try AuditRule.parse(value))
+            case "--remove-rule" where action == .edit: change.removeRules.append(try AuditRule.parse(value))
             case "--ignore-child": try append(value, to: &change.ignoreChildProcesses, option: args[i])
             case "--ignore-ip": try append(value, to: &change.ignoreIPs, option: args[i])
             case "--ignore-domain": try append(value, to: &change.ignoreDomains, option: args[i])
@@ -131,6 +143,9 @@ enum BarCommand: Sendable {
             }
         }
         if action == .add && change.processes.isEmpty { throw BarError("Укажите хотя бы один --process") }
+        if change.auditChromeHelper != nil && (!change.addRules.isEmpty || !change.removeRules.isEmpty) {
+            throw BarError("Не смешивайте --audit-chrome-helper с составными правилами в одной команде.")
+        }
         return .change(change)
     }
 }
@@ -240,6 +255,9 @@ struct ControlReply: Codable {
                 let names = group.processes.joined(separator: ", ")
                 lines.append("\(group.name) · \(group.enabled ? "вкл" : "выкл") · \(names) · \(ports) · \(group.expected.rawValue)")
                 if !group.ruleSummary.isEmpty { lines.append("  \(group.ruleSummary)") }
+                for (index, rule) in group.rules.enumerated() {
+                    lines.append("  \(index + 1). \(rule.expression)")
+                }
             }
         }
         if let ready {

@@ -9,6 +9,7 @@ struct AuditException: View {
     @State private var domain: String
     @State private var error: String?
     @State private var checking = false
+    @State private var composing = false
     @State private var lookup: Task<Void, Never>?
 
     init(row: AuditFlow, group: WatchGroup, suggested: String?,
@@ -71,6 +72,20 @@ struct AuditException: View {
     }
 
     var body: some View {
+        if composing || row.ruleIndex != nil {
+            AuditRuleEditor(group: group, rules: group.rules, index: row.ruleIndex, suggestion: row,
+                            save: { rules in
+                                try save(WatchChange(action: .edit, name: group.name, ignoreRules: rules))
+                                close()
+                            }, close: {
+                                if composing { composing = false } else { close() }
+                            })
+        } else {
+            addressForm
+        }
+    }
+
+    private var addressForm: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 Button(action: close) {
@@ -85,6 +100,13 @@ struct AuditException: View {
             }
             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
             .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+            if row.destinationException == nil {
+                Button { composing = true } label: {
+                    Label("Выбрать процесс, маршрут и порт…", systemImage: "slider.horizontal.3")
+                }
+                .buttonStyle(.link).disabled(checking)
+                Divider()
+            }
             SectionTabs(section: $section, labels: ["IP-адрес", "Домен"])
                 .disabled(checking)
             if section == 1 {

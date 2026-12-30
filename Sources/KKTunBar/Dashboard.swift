@@ -238,7 +238,7 @@ final class Monitor: ObservableObject {
     }
 
     func refreshDomains() {
-        let names = snapshot.auditing ? Set(snapshot.enabled.flatMap { $0.group.ignoreDomains ?? [] }) : []
+        let names = snapshot.auditing ? Set(snapshot.enabled.flatMap { $0.group.auditDomains }) : []
         auditDNS.refresh(names) { [weak self] answers in
             guard let self, self.snapshot.audit.enabled, answers != self.snapshot.audit.dns else { return }
             let groups = self.snapshot.providers.map(\.group)
