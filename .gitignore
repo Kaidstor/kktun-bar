@@ -1,4 +1,5 @@
 .build/
+/.release-local/
 .swiftpm/
 dist/
 .DS_Store
